@@ -120,6 +120,52 @@ export function createViews({ api, store, openModal, openPage = (_page, title, c
         field('Destination workspace', destinationWorkspace)
       );
       multiSection.append(el('h4', { class: 'moon-subheading', text: t('Add grant') }), addGrantForm, actions(button('Add transfer grant', async () => { const allowedExtensions = extensions.value.split(',').map((item) => item.trim()).filter(Boolean); if (!allowedExtensions.length) { toast(t('Provide at least one allowed extension.')); return; } if (!confirm(t('Add this cross-node transfer grant?'))) return; await mutate('/api/multi-node/grants', { id: grantId.value, sourceNodeId: source.value, destinationNodeId: destination.value, sourceWorkspace: sourceWorkspace.value, destinationWorkspace: destinationWorkspace.value, sourcePathPrefixes: ['.'], destinationBasePaths: ['.'], allowedExtensions, maxBytes: 536870912, transports: ['direct'] }, ['multiNode'], 'Transfer grant added.'); openDevices(); }, 'primary-button')));
+      // Owner-local import: no policy mutation before explicit confirmation.
+      const importFile = el('input', { type: 'file', accept: '.json,application/json' });
+      const importPreview = el('pre', { class: 'moon-message-box', text: 'Select a JSON file containing directional grants.' });
+      let pendingGrants = [];
+      const importButton = button('Approve imported grants', async () => {
+        const selected = pendingGrants.slice();
+        if (!selected.length) return;
+        if (!confirm('Approve these ' + selected.length + ' cross-node grants on this workstation? Review the preview first. A runtime restart is required.')) return;
+        importButton.disabled = true;
+        try {
+          for (const grant of selected) await mutate('/api/multi-node/grants', grant, ['multiNode'], 'Transfer grant saved.');
+          openDevices();
+          toast('Grants saved. Restart the MCP runtime to activate them.');
+        } catch (error) {
+          toast('Import stopped: ' + requestError(error) + '. Review saved grants before retrying.');
+          openDevices();
+        } finally { pendingGrants = []; }
+      }, 'primary-button');
+      importButton.disabled = true;
+      importFile.addEventListener('change', async () => {
+        pendingGrants = []; importButton.disabled = true;
+        try {
+          const file = importFile.files?.[0];
+          if (!file || file.size > 65536) throw new Error('Select a JSON file of at most 64 KiB.');
+          const parsed = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+          const items = Array.isArray(parsed) ? parsed : parsed.grants;
+          if (!Array.isArray(items) || items.length < 1 || items.length > 16) throw new Error('Expected 1-16 grants.');
+          const ids = new Set();
+          const safeRelative = (value) => typeof value === 'string' && value.length > 0 && value.length <= 1024 && value.split('/').every(part => part && part !== '.' && part !== '..') && !/[\\:]/.test(value);
+          for (const grant of items) {
+            if (!grant || !/^[A-Za-z0-9._-]{1,96}$/.test(grant.id) || ids.has(grant.id) || grant.enabled !== true) throw new Error('Invalid or duplicate enabled grant ID.');
+            ids.add(grant.id);
+            if (!/^[A-Za-z0-9._-]{1,128}$/.test(grant.sourceNodeId) || !/^[A-Za-z0-9._-]{1,128}$/.test(grant.destinationNodeId) || grant.sourceNodeId === grant.destinationNodeId || ![grant.sourceNodeId, grant.destinationNodeId].includes(multi.localNodeId)) throw new Error('Grant must connect this workstation to a different node.');
+            if (![grant.sourceWorkspace, grant.destinationWorkspace].every(value => typeof value === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(value))) throw new Error('Invalid workspace.');
+            if (![grant.sourcePathPrefixes, grant.destinationBasePaths].every(list => Array.isArray(list) && list.length >= 1 && list.length <= 32 && list.every(safeRelative))) throw new Error('Import requires specific relative directories; whole-workspace grants are not accepted.');
+            if (!Array.isArray(grant.allowedExtensions) || !grant.allowedExtensions.length || grant.allowedExtensions.length > 64 || !grant.allowedExtensions.every(ext => typeof ext === 'string' && /^\.[A-Za-z0-9]{1,16}$/.test(ext))) throw new Error('Invalid file extensions.');
+            if (!Number.isSafeInteger(grant.maxBytes) || grant.maxBytes < 1 || grant.maxBytes > 536870912 || !Array.isArray(grant.transports) || !grant.transports.length || grant.transports.length > 2 || !grant.transports.every(mode => ['direct', 'relay'].includes(mode))) throw new Error('Invalid transfer limits.');
+            const existing = grants.find(item => item.id === grant.id);
+            if (existing && JSON.stringify(existing) !== JSON.stringify(grant)) throw new Error('Existing grant ID differs: ' + grant.id + '. Remove or review it locally first.');
+          }
+          pendingGrants = items.filter(grant => !grants.some(existing => existing.id === grant.id));
+          importPreview.textContent = JSON.stringify(items, null, 2) + (pendingGrants.length ? '\n\nNew grants: ' + pendingGrants.length : '\n\nAll grants already installed.');
+          importButton.disabled = !pendingGrants.length;
+        } catch (error) { importPreview.textContent = 'Import rejected: ' + requestError(error); }
+      });
+      multiSection.append(el('h4', { class: 'moon-subheading', text: 'Import scoped transfer grants' }), field('Grant JSON file', importFile), importPreview, actions(importButton));
       const multiDetails = el('details', { class: 'agent-advanced device-advanced' }, el('summary', { text: t('Advanced multi-node transfers') }));
       multiDetails.append(multiSection); content.append(multiDetails);
     }

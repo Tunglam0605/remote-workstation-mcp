@@ -610,16 +610,26 @@ export function registerCoreTools(server: McpServer, ctx: AppContext, registered
       maxWaves: z.number().int().min(1).max(128).default(32),
       maxMinutes: z.number().int().min(1).max(240).default(60),
       maxParallel: z.number().int().min(1).max(4).default(1),
+      newRun: z.boolean().default(false),
       maxRepairs: z.number().int().min(0).max(8).default(0),
       repairRules: z.array(z.object({ verificationTaskId: z.string().uuid(), templateTaskId: z.string().uuid() })).max(16).default([]),
       acceptanceTaskIds: z.array(z.string().uuid()).max(32).default([])
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
-  }, async ({ workSessionId, objectiveId, maxWaves, maxMinutes, maxParallel, maxRepairs, repairRules, acceptanceTaskIds }) => result(await audited(ctx.audit, 'work_goal_start', undefined, () =>
+  }, async ({ workSessionId, objectiveId, maxWaves, maxMinutes, maxParallel, newRun, maxRepairs, repairRules, acceptanceTaskIds }) => result(await audited(ctx.audit, 'work_goal_start', undefined, () =>
     ctx.runInWorkSession(workSessionId, () =>
-      ctx.objectiveGoalLoop.start(objectiveId, { maxWaves, maxMinutes, maxParallel, maxRepairs, repairRules, acceptanceTaskIds })
+      ctx.objectiveGoalLoop.start(objectiveId, { maxWaves, maxMinutes, maxParallel, newRun, maxRepairs, repairRules, acceptanceTaskIds })
     )
   )));
+
+  server.registerTool('work_goal_resume', {
+    description: 'Resume an explicitly paused or interrupted Goal using its existing run ID, approved plan hash, remaining wave/repair budgets and original deadline. Never silently starts a new budget or replays completed task generations.',
+    inputSchema: z.object({ workSessionId: z.string().uuid(), objectiveId: z.string().uuid(), runId: z.string().uuid() }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false }
+  }, async ({ workSessionId, objectiveId, runId }) => result(await audited(ctx.audit, 'work_goal_resume', undefined, () =>
+    ctx.runInWorkSession(workSessionId, () => ctx.objectiveGoalLoop.resume(objectiveId, runId))
+  )));
+
 
   server.registerTool('work_goal_status', {
     description: 'Read loop status for a caller-owned Work Objective. Task Attempts and Task Graph remain the durable evidence.',
@@ -630,7 +640,7 @@ export function registerCoreTools(server: McpServer, ctx: AppContext, registered
   )));
 
   server.registerTool('work_goal_pause', {
-    description: 'Request a pause after the current wave. Does not preempt a running task. Resume by explicitly starting the existing objective again.',
+    description: 'Request a pause after the current wave. Does not preempt a running task. Resume using work_goal_resume with the same run ID, preserving its budget.',
     inputSchema: z.object({ workSessionId: z.string().uuid(), objectiveId: z.string().uuid() }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
   }, async ({ workSessionId, objectiveId }) => result(await audited(ctx.audit, 'work_goal_pause', undefined, () =>

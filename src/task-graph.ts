@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { goalPlanIdentity, isRepairableVerification, isRepairTemplate } from './goal-plan-contract.js';
+import { goalPlanIdentity, goalTaskIdentity, isRepairableVerification, isRepairTemplate } from './goal-plan-contract.js';
 import fs from 'node:fs/promises';
 import { atomicRenameWithRetry } from './task-attempt-store.js';
 import path from 'node:path';
@@ -616,13 +616,15 @@ export class TaskGraphStore {
   }
 
 
-  async startTask(objectiveId: string, taskId: string): Promise<WorkTask> {
+  async startTask(objectiveId: string, taskId: string, guard?: { planHash?: string; taskIdentity?: string }): Promise<WorkTask> {
     return this.mutate(async () => {
       const state = await this.load();
       const objective = this.ownedObjective(state, objectiveId);
       const task = objective.tasks.find(item => item.id === bounded(taskId, 'taskId', 64));
       if (!task) throw new Error(`Unknown Work Task '${taskId}'.`);
       if (task.status !== 'ready') throw new Error(`Work Task '${task.id}' is not ready (status=${task.status}).`);
+      if (guard?.planHash && goalPlanIdentity(objective) !== guard.planHash) throw new Error('GOAL_PLAN_CHANGED_AT_DISPATCH');
+      if (guard?.taskIdentity && goalTaskIdentity(task) !== guard.taskIdentity) throw new Error('TASK_BINDING_CHANGED_AT_DISPATCH');
       const timestamp = this.now().toISOString();
       task.status = 'running';
       task.startedAt = timestamp;

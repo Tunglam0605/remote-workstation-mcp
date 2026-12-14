@@ -128,6 +128,7 @@ const TOOL_SCOPES: Record<string, WorkstationScope> = {
   work_objective_dispatch_task: 'workstation.execute',
   work_objective_dispatch_wave: 'workstation.execute',
   work_goal_start: 'workstation.execute',
+  work_goal_resume: 'workstation.execute',
   work_goal_status: 'workstation.read',
   work_goal_pause: 'workstation.execute',
   work_objective_execute_task: 'workstation.execute',

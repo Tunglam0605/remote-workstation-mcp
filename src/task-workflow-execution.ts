@@ -1,3 +1,4 @@
+import { goalTaskIdentity } from './goal-plan-contract.js';
 import type { EngineeringWorkflowExecutionService } from './engineering-workflow-execution.js';
 import type { TaskAttemptRecord, TaskAttemptStatus, TaskAttemptStore, TaskProviderAttemptRecord } from './task-attempt-store.js';
 import type { TaskExecutionCoordinator } from './task-executor.js';
@@ -135,7 +136,7 @@ export class TaskWorkflowExecutionService {
     };
   }
 
-  async execute(objectiveId: string, taskId: string) {
+  async execute(objectiveId: string, taskId: string, expectedPlanHash?: string) {
     const task = await this.task(objectiveId, taskId);
     const existing = await this.taskAttempts.getForGeneration(
       objectiveId,
@@ -155,15 +156,15 @@ export class TaskWorkflowExecutionService {
       throw new Error(`TASK_NOT_DISPATCHABLE: Work Task '${taskId}' has no persisted execution binding.`);
     }
     if (task.execution.kind === 'engineering-workflow') {
-      return await this.executeWorkflow(objectiveId, task);
+      return await this.executeWorkflow(objectiveId, task, expectedPlanHash);
     }
     if (task.execution.kind === 'worker-provider') {
-      return await this.executeWorker(objectiveId, task);
+      return await this.executeWorker(objectiveId, task, expectedPlanHash);
     }
     throw new Error(`TASK_NOT_DISPATCHABLE: Work Task '${taskId}' has an unsupported execution binding.`);
   }
 
-  private async executeWorkflow(objectiveId: string, task: WorkTask) {
+  private async executeWorkflow(objectiveId: string, task: WorkTask, expectedPlanHash?: string) {
     if (!task.execution || task.execution.kind !== 'engineering-workflow') {
       throw new Error(`TASK_NOT_DISPATCHABLE: Work Task '${task.id}' has no typed engineering-workflow binding.`);
     }
@@ -194,6 +195,7 @@ export class TaskWorkflowExecutionService {
           return output;
         },
         {
+          dispatchGuard: { planHash: expectedPlanHash, taskIdentity: goalTaskIdentity(task) },
           onStarted: async started => {
             const begun = await this.taskAttempts.begin(objectiveId, task.id, started.generation);
             if (!begun.created) {
@@ -269,7 +271,7 @@ export class TaskWorkflowExecutionService {
     }
   }
 
-  private async executeWorker(objectiveId: string, task: WorkTask) {
+  private async executeWorker(objectiveId: string, task: WorkTask, expectedPlanHash?: string) {
     if (!task.execution || task.execution.kind !== 'worker-provider') {
       throw new Error(`TASK_NOT_DISPATCHABLE: Work Task '${task.id}' has no worker-provider binding.`);
     }
@@ -471,6 +473,7 @@ export class TaskWorkflowExecutionService {
             error instanceof WorkerProviderOutcomeError && error.providerStatus === 'cancelled'
               ? 'cancelled'
               : 'failed',
+          dispatchGuard: { planHash: expectedPlanHash, taskIdentity: goalTaskIdentity(task) },
           onStarted: async started => {
             const begun = await this.taskAttempts.begin(
               objectiveId,

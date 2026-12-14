@@ -29,7 +29,7 @@ export interface ObjectiveWaveAwarenessSource {
 }
 
 export interface ObjectiveWaveExecutor {
-  execute(objectiveId: string, taskId: string): Promise<unknown>;
+  execute(objectiveId: string, taskId: string, expectedPlanHash?: string): Promise<unknown>;
   dispatch?(objectiveId: string, taskId: string): Promise<unknown>;
 }
 
@@ -119,14 +119,14 @@ export class ObjectiveWaveExecutionService {
     };
   }
 
-  async executeWave(objectiveId: string, input: ObjectiveWaveExecutionInput = {}, allowedGenerations?: ReadonlyMap<string, number>): Promise<ObjectiveWaveExecutionResult> {
+  async executeWave(objectiveId: string, input: ObjectiveWaveExecutionInput = {}, allowedGenerations?: ReadonlyMap<string, number>, expectedPlanHash?: string): Promise<ObjectiveWaveExecutionResult> {
     const limit = boundedInteger(input.limit, 16, 1, 64, 'limit');
     const maxParallel = boundedInteger(input.maxParallel, 2, 1, 4, 'maxParallel');
     const snapshot = await this.awareness.snapshot(objectiveId, limit);
     const selected = selectWave(snapshot.plan.filter(item => !allowedGenerations || allowedGenerations.get(item.task.id) === item.task.generation), maxParallel);
     const results = await Promise.all(selected.map(async item => {
       try {
-        await this.execution.execute(objectiveId, item.task.id);
+        await this.execution.execute(objectiveId, item.task.id, expectedPlanHash);
       } catch (error) {
         // Durable Task Graph state is authoritative; refresh below rather than trusting the thrown provider/workflow error.
         return { taskId: item.task.id, title: item.task.title, thrown: message(error) };

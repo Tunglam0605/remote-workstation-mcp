@@ -1,4 +1,4 @@
-# Autonomous Goal Loop (experimental V2)
+# Autonomous Goal Loop (experimental V3)
 
 ## Contract
 
@@ -10,7 +10,7 @@ ChatGPT interprets the user prompt, project scope, constraints and acceptance cr
 2. Create an Objective containing the original goal and acceptance criteria.
 3. Decompose into implementation and verification tasks. For repairable verification, use an existing AI source-edit task as a direct dependency; bind the verification to the exact session worktree, not the original repository.
 4. Call work_goal_start with the session/objective IDs, maxWaves (32 default), maxMinutes (60 default), maxParallel (1 default). Optional maxRepairs (0 default, 0–8), repairRules (verificationTaskId/templateTaskId pairs), acceptanceTaskIds (explicit isolated software verification tasks).
-5. Observe work_goal_status and work_objective_summary/attempts/timeline. Use work_goal_pause to pause after the current wave; explicit work_goal_start resumes with a new budget. Review checkpoint and attempts before restart.
+5. Observe work_goal_status and work_objective_summary/attempts/timeline. Use work_goal_pause to pause after the current wave; work_goal_resume resumes the same run with its original budget. Review checkpoint and attempts before restart.
 
 ### Bounded adaptive correction
 
@@ -22,7 +22,7 @@ Blocked, cancelled, missing evidence, non-isolated paths, failed repair workers,
 
 Configured acceptance IDs and repair-rule verification IDs require matching successful current-generation Task Attempt and Workflow Run records. Verification must start after all source-edit/repair tasks finish; stale evidence blocks completion. Evidence is scoped to selected software workflows, not proof of full behavioral equivalence or hardware acceptance. Without acceptance IDs, completion means DAG success only.
 
-A latest checkpoint per principal/session/objective is stored in the local goal-checkpoints directory with atomic replacement. After runtime restart, active checkpoints are reported as interrupted; no silent re-execution. Explicit start revalidates the current graph and preserves required acceptance IDs from the previous checkpoint. Repair budgets are per explicit run. The checkpoint is not an authorization credential. Runtime deployment must use a single authoritative process for a given node/store, consistent with existing RWMCP state stores.
+A latest checkpoint per principal/session/objective is stored in the local goal-checkpoints directory with atomic replacement. After runtime restart, active checkpoints are reported as interrupted; no silent re-execution. Explicit resume revalidates the current graph and preserves the original run budget; explicit new runs have a new budget and retain required acceptance IDs. The checkpoint is not an authorization credential. Runtime deployment must use a single authoritative process for a given node/store, consistent with existing RWMCP state stores.
 
 ### Example prompt (natural-language convention)
 
@@ -35,3 +35,31 @@ A latest checkpoint per principal/session/objective is stored in the local goal-
  Never flash, deploy, push, alter hardware, or change permissions without separate approval.
 
 The slash-style command is a convention interpreted by the connected assistant. The backend adapts within explicitly approved repair templates; arbitrary model-driven replanning of the whole goal is not implemented. Workers must already be configured and authorized.
+
+## V3: reference-driven reliability improvements
+
+| Reference | Design pattern adopted in RWMCP | Source |
+| --- | --- | --- |
+| OpenAI Agents SDK (TypeScript) | Preserve run identity, turn/wave counters and deadlines on resume; guard execution at the dispatch boundary; trace lifecycle events. | https://github.com/openai/openai-agents-js ; https://openai.github.io/openai-agents-js/guides/running-agents/ |
+| LangGraph | Persist execution configuration and state; explicit interrupt/resume with the same identity. | https://github.com/langchain-ai/langgraph ; https://docs.langchain.com/oss/javascript/langgraph/thinking-in-langgraph |
+| Microsoft AutoGen | Composable stopping conditions: deadline, repair budget, failed evidence, changed plan and no progress. | https://github.com/microsoft/autogen ; https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/termination.html |
+| OpenHands | Stop when claimed progress does not correspond to an observed task-state transition. This is a narrow graph-level detector, not full agent-loop semantic analysis. | https://github.com/OpenHands/OpenHands ; https://github.com/OpenHands/software-agent-sdk/blob/main/openhands-sdk/openhands/sdk/conversation/stuck_detector.py |
+| Temporal | Separate orchestration from side-effecting activities; persist reservation before dispatch; use existing immutable generation attempts instead of automatic replay. | https://github.com/temporalio/temporal ; https://github.com/temporalio/documentation/blob/main/docs/encyclopedia/retry-policies.mdx |
+| OpenAI Codex | Retain scoped coding workers as executors instead of replacing the workstation policy layer. | https://github.com/openai/codex |
+
+References reviewed 2026-12-14. These are architectural references, not dependencies or copied source. Native RWMCP TypeScript services remain authoritative.
+
+### Resume and trace
+
+- work_goal_resume(workSessionId, objectiveId, runId) restores an explicitly paused or interrupted V3 run with its original wave/repair counts, deadline, repair rules and concurrency settings.
+- Time spent paused counts against the original deadline. Wave reservation is persisted before dispatch; an interrupted reserved wave is conservatively counted. Successful generations are not replayed.
+- A changed approved plan, running/cancelled task or exhausted budget refuses resume. A V2 checkpoint without execution configuration cannot safely resume; inspect it and explicitly start a new run.
+- Starting with newRun=true explicitly replaces a paused/interrupted run's budget; ordinary start refuses accidental reset. An exhausted/terminal run may be explicitly started as a new run. No runtime auto-restart of a goal.
+- The status includes a bounded sequence of up to 256 lifecycle events. Task Attempts and Workflow Runs remain the full evidence for task execution. Checkpoint input is validated and bounded, and reads/writes are serialized in one authoritative runtime.
+- A terminal status with settling=true is still flushing its final checkpoint; wait until settling=false before issuing start/resume. Pause is cooperative.
+- Before each execution, an atomic task-store guard verifies the approved plan hash and the actual task binding. This prevents stale scheduler snapshots from starting changed plans. In-flight operations remain subject to existing cancellation/policy mechanisms.
+- The graph-level no-progress guard requires each selected READY task to reach a durable terminal state of the same generation. It does not certify semantic quality or detect all repeated code edits.
+
+### Remaining work
+
+This is not the native ChatGPT or Codex goal command. General model-driven replanning, independent semantic review with structured criteria, automatic final re-verification after later edits, and production-runtime integration still need implementation and real provider end-to-end acceptance. No new provider credentials, dependencies, permission grants or automatic production deployment are introduced.

@@ -67,7 +67,7 @@ async function fixture(t: test.TestContext, workflow = 'firmware.build', project
 async function settled(loop: ObjectiveGoalLoopService, id: string) {
   for (let i = 0; i < 500; i++) {
     const result = await loop.status(id);
-    if (result.run && !['running', 'pausing'].includes(result.run.state)) {
+    if (result.run && !result.settling && !['running', 'pausing'].includes(result.run.state)) {
       // Allow the final checkpoint to flush.
       return result.run;
     }
@@ -165,4 +165,50 @@ test('adaptive repair requires write scope in addition to execute authority', as
   const f = await fixture(t);
   await assert.rejects(runAsPrincipal({ id: 'owner', type: 'test', scopes: ['workstation.execute'], authenticated: true },
     () => f.loop.start(f.objective.id, { maxRepairs: 1, repairRules: f.rules })), /lacks required scope/);
+}));
+
+test('runtime restart resumes checkpoint with original repair and wave budget, without replay', async t => runWithWorkSession(session, async () => {
+  const f = await fixture(t);
+  await f.runner(f.objective.id);
+  const graph = await f.graphs.get(f.objective.id);
+  const key = JSON.stringify(['owner', session, graph.id]);
+  const deadlineAt = new Date(Date.now() + 60_000).toISOString();
+  await f.checkpoints.save(key, { runId: 'existing-run', objectiveId: graph.id, state: 'running', waves: 1, maxWaves: 4,
+    repairs: 0, maxRepairs: 1, repairTaskIds: [], acceptanceTaskIds: [f.verify.id], planHash: goalPlanIdentity(graph),
+    execution: { rules: f.rules, waveOptions: { limit: 64, maxParallel: 1 } }, events: [],
+    startedAt: new Date().toISOString(), deadlineAt });
+  const restarted = new ObjectiveGoalLoopService(f.graphs, { executeWave: f.runner }, f.recovery, f.checkpoints);
+  assert.equal((await restarted.status(graph.id)).run?.state, 'interrupted');
+  await assert.rejects(restarted.start(graph.id), /GOAL_RESUME_REQUIRED/);
+  const resumed = await restarted.resume(graph.id, 'existing-run');
+  assert.equal(resumed.deadlineAt, deadlineAt);
+  const result = await settled(restarted, graph.id);
+  assert.equal(result.state, 'completed', result.reason);
+  assert.equal(result.waves, 4);
+  assert.equal(result.repairs, 1);
+  assert.equal(result.runId, 'existing-run');
+  assert.equal((await f.attempts.list({ objectiveId: graph.id })).length, 4);
+}));
+
+test('resume rejects exhausted deadline and malformed checkpoint budget', async t => runWithWorkSession(session, async () => {
+  const f = await fixture(t);
+  const graph = await f.graphs.get(f.objective.id);
+  const key = JSON.stringify(['owner', session, graph.id]);
+  const at = new Date(Date.now() - 60_000).toISOString();
+  const record = { runId: 'expired-run', objectiveId: graph.id, state: 'paused' as const, waves: 1, maxWaves: 2,
+    repairs: 0, maxRepairs: 0, repairTaskIds: [], acceptanceTaskIds: [], planHash: goalPlanIdentity(graph),
+    execution: { rules: [], waveOptions: { limit: 64, maxParallel: 1 } }, events: [],
+    startedAt: at, deadlineAt: at };
+  await f.checkpoints.save(key, record);
+  await assert.rejects(f.loop.resume(graph.id, record.runId), /GOAL_BUDGET_EXHAUSTED/);
+  await assert.rejects(f.checkpoints.save(key, { ...record, waves: 3 }), /GOAL_CHECKPOINT_INVALID/);
+}));
+
+test('atomic dispatch guard rejects changed plan before task starts', async t => runWithWorkSession(session, async () => {
+  const f = await fixture(t);
+  const original = await f.graphs.get(f.objective.id);
+  await f.graphs.addTask(original.id, { title: 'External task' });
+  await assert.rejects(f.graphs.startTask(original.id, f.impl.id, { planHash: goalPlanIdentity(original) }), /GOAL_PLAN_CHANGED_AT_DISPATCH/);
+  assert.equal((await f.graphs.get(original.id)).tasks[0]?.status, 'ready');
+  await assert.rejects(f.graphs.startTask(original.id, f.impl.id, { taskIdentity: 'stale-binding' }), /TASK_BINDING_CHANGED_AT_DISPATCH/);
 }));

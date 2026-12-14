@@ -1,3 +1,4 @@
+import { goalPlanIdentity } from '../src/goal-plan-contract.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -1149,5 +1150,25 @@ test('Antigravity capacity failure falls through to Codex for frontend-preferred
       attempts[0]?.providerAttempts?.map(item => [item.providerId, item.status]),
       [['antigravity-local', 'blocked'], ['codex-local', 'succeeded']]
     );
+  });
+});
+
+test('workflow dispatch rejects stale approved plan before invoking provider or creating attempt', async t => {
+  let invoked = 0;
+  const fx = await fixture(t, async () => {
+    invoked++;
+    return { workflow: 'firmware.build', status: 'succeeded', plan: { steps: [] }, steps: [] };
+  });
+  await runWithWorkSession(SESSION, async () => {
+    const objective = await fx.taskGraphs.create({ name: 'Guarded', objective: 'Build approved task only' });
+    const task = await fx.taskGraphs.addTask(objective.id, { title: 'Build',
+      concurrency: { operation: 'project.inspect' }, execution: binding() });
+    const approved = goalPlanIdentity(await fx.taskGraphs.get(objective.id));
+    await fx.taskGraphs.addTask(objective.id, { title: 'Concurrent modification' });
+    await assert.rejects(fx.taskWorkflowExecution.execute(objective.id, task.id, approved), /GOAL_PLAN_CHANGED_AT_DISPATCH/);
+    assert.equal(invoked, 0);
+    assert.equal((await fx.taskGraphs.get(objective.id)).tasks[0]?.status, 'ready');
+    assert.equal((await fx.taskAttempts.list({ objectiveId: objective.id })).length, 0);
+    assert.equal((await fx.workflowRuns.list()).length, 0);
   });
 });

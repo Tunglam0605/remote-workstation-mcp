@@ -14,6 +14,7 @@ export interface TaskExecutionResult<T> {
 }
 
 export interface TaskExecutionHooks {
+  dispatchGuard?: { planHash?: string; taskIdentity?: string };
   onStarted?: (task: WorkTask) => void | Promise<void>;
   classifyError?: (error: unknown) => 'failed' | 'cancelled';
 }
@@ -73,7 +74,7 @@ export class TaskExecutionCoordinator {
       }
 
       try {
-        const started = await this.store.startTask(objectiveId, taskId);
+        const started = await this.store.startTask(objectiveId, taskId, hooks.dispatchGuard);
         try {
           await hooks.onStarted?.(started);
           const result = await operation();

@@ -44,6 +44,8 @@ import { ExecutionTimelineService } from './execution-timeline.js';
 import { ObjectiveDecompositionService } from './objective-decomposition.js';
 import { ObjectiveWaveExecutionService } from './objective-wave-execution.js';
 import { ObjectiveGoalLoopService } from './objective-goal-loop.js';
+import { GoalRecoveryService } from './goal-recovery.js';
+import { GoalCheckpointStore } from './goal-checkpoint-store.js';
 import { ProjectSessionGroupService, ProjectSessionGroupStore } from './project-session-group.js';
 import { ProjectCoordinationService } from './project-coordination.js';
 import { TaskAttemptStore } from './task-attempt-store.js';
@@ -212,7 +214,8 @@ export async function createContext() {
   const engineeringWorkflowExecution = new EngineeringWorkflowExecutionService(engineering.workflows, workflowRuns, qualityObservations, nodeInterlocks);
   const taskWorkflowExecution = new TaskWorkflowExecutionService(taskGraphs, taskExecutor, engineeringWorkflowExecution, taskAttempts, workerProviders, workSessions, worktreeManager, executionPolicy, desktopNotifications);
   const objectiveWaveExecution = new ObjectiveWaveExecutionService(schedulerAwareness, taskWorkflowExecution, taskGraphs);
-  const objectiveGoalLoop = new ObjectiveGoalLoopService(taskGraphs, objectiveWaveExecution);
+  const objectiveGoalLoop = new ObjectiveGoalLoopService(taskGraphs, objectiveWaveExecution,
+    new GoalRecoveryService(taskAttempts, workflowRuns, taskGraphs, worktreeManager, paths), new GoalCheckpointStore());
   process.once('beforeExit', () => {
     void web.browser.closeAll();
     web.existingChrome.closeAll();

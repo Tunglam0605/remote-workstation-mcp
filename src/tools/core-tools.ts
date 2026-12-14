@@ -603,18 +603,21 @@ export function registerCoreTools(server: McpServer, ctx: AppContext, registered
   )));
 
   server.registerTool('work_goal_start', {
-    description: 'Start a bounded detached loop over the caller-owned approved executable Work Objective DAG. Automatically runs subsequent waves until all tasks succeed, a blocker occurs, pause is requested or a budget is reached. Does not invent tasks, retry failures or bypass policy. A completed loop is graph success, not proof of semantic acceptance; include explicit verification tasks.',
+    description: 'Start a bounded detached loop over the caller-owned approved executable Work Objective DAG. Automatically runs subsequent waves until all tasks succeed, a blocker occurs, pause is requested or a budget is reached. Optional explicit repairRules permit bounded insertion of source-edit repairs after failed isolated software verification; acceptanceTaskIds require current durable verification evidence. Never bypasses policy or replays hardware.',
     inputSchema: z.object({
       workSessionId: z.string().uuid(),
       objectiveId: z.string().uuid(),
       maxWaves: z.number().int().min(1).max(128).default(32),
       maxMinutes: z.number().int().min(1).max(240).default(60),
-      maxParallel: z.number().int().min(1).max(4).default(1)
+      maxParallel: z.number().int().min(1).max(4).default(1),
+      maxRepairs: z.number().int().min(0).max(8).default(0),
+      repairRules: z.array(z.object({ verificationTaskId: z.string().uuid(), templateTaskId: z.string().uuid() })).max(16).default([]),
+      acceptanceTaskIds: z.array(z.string().uuid()).max(32).default([])
     }),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
-  }, async ({ workSessionId, objectiveId, maxWaves, maxMinutes, maxParallel }) => result(await audited(ctx.audit, 'work_goal_start', undefined, () =>
+  }, async ({ workSessionId, objectiveId, maxWaves, maxMinutes, maxParallel, maxRepairs, repairRules, acceptanceTaskIds }) => result(await audited(ctx.audit, 'work_goal_start', undefined, () =>
     ctx.runInWorkSession(workSessionId, () =>
-      ctx.objectiveGoalLoop.start(objectiveId, { maxWaves, maxMinutes, maxParallel })
+      ctx.objectiveGoalLoop.start(objectiveId, { maxWaves, maxMinutes, maxParallel, maxRepairs, repairRules, acceptanceTaskIds })
     )
   )));
 

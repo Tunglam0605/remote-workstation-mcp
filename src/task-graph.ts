@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { goalPlanIdentity, isRepairableVerification, isRepairTemplate } from './goal-plan-contract.js';
 import fs from 'node:fs/promises';
+import { atomicRenameWithRetry } from './task-attempt-store.js';
 import path from 'node:path';
 import { ConcurrencyPolicy, type ConcurrencyDecision, type ConcurrencyOperation } from './concurrency-policy.js';
 import { engineeringWorkflowIdSchema, persistedWorkflowParametersSchema, type PersistedWorkflowParameters } from './engineering-workflow-contract.js';
@@ -381,7 +383,7 @@ export class TaskGraphStore {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
     const temp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
     await fs.writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(temp, this.file);
+    try { await atomicRenameWithRetry(temp, this.file); } finally { await fs.rm(temp, { force: true }).catch(() => undefined); }
     if (process.platform !== 'win32') await fs.chmod(this.file, 0o600);
   }
 
@@ -567,6 +569,53 @@ export class TaskGraphStore {
     });
   }
 
+  // Atomic repair insertion: failed verification remains the same task identity, with a fresh generation.
+  async insertGoalRepair(objectiveId: string, expectedPlan: string, verificationId: string, templateId: string, attemptId: string): Promise<WorkObjective> {
+    return this.mutate(async () => {
+      const state = await this.load();
+      const objective = this.ownedObjective(state, objectiveId);
+      if (goalPlanIdentity(objective) !== expectedPlan) throw new Error('GOAL_PLAN_CHANGED');
+      const verify = objective.tasks.find(t => t.id === verificationId);
+      const template = objective.tasks.find(t => t.id === templateId);
+      if (!verify || !template || verify.status !== 'failed' || !isRepairableVerification(verify)
+        || template.status !== 'succeeded' || !isRepairTemplate(template)
+        || !verify.dependencies.includes(template.id)
+        || objective.tasks.some(t => t.status === 'running' || t.status === 'cancelled' || (t.status === 'failed' && t.id !== verify.id))) {
+        throw new Error('GOAL_REPAIR_NOT_ALLOWED: verification/template state or dependency is invalid.');
+      }
+      if (objective.tasks.length >= this.maxTasksPerObjective || verify.generation >= 1_000_000) {
+        throw new Error('GOAL_REPAIR_CAPACITY');
+      }
+      const now = this.now().toISOString();
+      const description = [
+        'Diagnose and fix the failed software verification in the assigned isolated worktree. Stay within the original implementation scope below. Do not deploy, flash, push, or change permissions. Inspect current changes and local build/test diagnostics; repair and retest.',
+        'Verification: ' + (verify.execution?.kind === 'engineering-workflow' ? verify.execution.workflow : ''),
+        'Failed attempt ID: ' + bounded(attemptId, 'attemptId', 64),
+        'Original task: ' + template.title,
+        'Original task detail: ' + (template.description ?? '')
+      ].join('\n');
+      // Fail closed rather than truncating original requirements.
+      const repair: WorkTask = {
+        version: 1, id: randomUUID(), objectiveId, sequence: objective.tasks.length + 1, generation: 1,
+        title: 'Repair verification generation ' + verify.generation,
+        description: bounded(description, 'repair description', 2048),
+        priority: verify.priority, status: 'pending', dependencies: [...verify.dependencies],
+        concurrency: structuredClone(template.concurrency), execution: structuredClone(template.execution),
+        createdAt: now, updatedAt: now
+      };
+      objective.tasks.push(repair);
+      verify.dependencies = uniqueDependencies([...verify.dependencies, repair.id]);
+      verify.generation++;
+      verify.status = 'pending';
+      verify.updatedAt = now;
+      delete verify.error; delete verify.startedAt; delete verify.endedAt;
+      normalizeGraph(objective, now);
+      await this.save(state);
+      return structuredClone(objective);
+    });
+  }
+
+
   async startTask(objectiveId: string, taskId: string): Promise<WorkTask> {
     return this.mutate(async () => {
       const state = await this.load();
@@ -689,17 +738,21 @@ export class TaskGraphStore {
   }
 
   async get(objectiveId: string): Promise<WorkObjective> {
-    const state = await this.load();
-    return structuredClone(this.ownedObjective(state, objectiveId));
+    return this.mutate(async () => {
+      const state = await this.load();
+      return structuredClone(this.ownedObjective(state, objectiveId));
+    });
   }
 
   async list(): Promise<WorkObjective[]> {
-    const owner = this.owner();
-    const state = await this.load();
-    return state.objectives
-      .filter(item => item.principalId === owner.principalId && item.workSessionId === owner.workSessionId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
-      .map(item => structuredClone(item));
+    return this.mutate(async () => {
+      const owner = this.owner();
+      const state = await this.load();
+      return state.objectives
+        .filter(item => item.principalId === owner.principalId && item.workSessionId === owner.workSessionId)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+        .map(item => structuredClone(item));
+    });
   }
 
   async readyTasks(objectiveId: string): Promise<WorkTask[]> {

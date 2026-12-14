@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
+import { atomicRenameWithRetry } from './task-attempt-store.js';
 import path from 'node:path';
 import { resolveResourceOwner, type ResourceOwnerSource } from './security/execution-context.js';
 import { setupConfigDir } from './setup/settings.js';
@@ -90,7 +91,7 @@ export class WorkflowRunStore {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
     const temp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
     await fs.writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(temp, this.file);
+    try { await atomicRenameWithRetry(temp, this.file); } finally { await fs.rm(temp, { force: true }).catch(() => undefined); }
     if (process.platform !== 'win32') await fs.chmod(this.file, 0o600);
   }
 

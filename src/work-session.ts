@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { atomicRenameWithRetry } from './task-attempt-store.js';
 import { setupConfigDir } from './setup/settings.js';
 
 export const IMPLICIT_WORK_SESSION_ID = 'implicit' as const;
@@ -290,7 +291,7 @@ export class WorkSessionStore {
     await fs.mkdir(path.dirname(this.file), { recursive: true });
     const temp = this.file + '.' + process.pid + '.' + Date.now() + '.tmp';
     await fs.writeFile(temp, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(temp, this.file);
+    try { await atomicRenameWithRetry(temp, this.file); } finally { await fs.rm(temp, { force: true }).catch(() => undefined); }
     if (process.platform !== 'win32') await fs.chmod(this.file, 0o600);
   }
 
@@ -429,14 +430,16 @@ export class WorkSessionStore {
   async inspect(sessionId: string, includeTerminal = true): Promise<WorkSession> {
     const normalized = sessionId.trim();
     if (!normalized) throw new Error('Work Session id must not be empty.');
-    const state = await this.load();
-    const session = this.findOwned(state, normalized);
-    if (!session) throw new Error('Unknown Work Session ' + normalized + '.');
-    const snapshot = this.snapshotWithTimeouts(session);
-    if (!includeTerminal && isTerminal(snapshot.status)) {
-      throw new Error('Work Session ' + normalized + ' is ' + snapshot.status + '.');
-    }
-    return snapshot;
+    return this.mutate(async () => {
+      const state = await this.load();
+      const session = this.findOwned(state, normalized);
+      if (!session) throw new Error('Unknown Work Session ' + normalized + '.');
+      const snapshot = this.snapshotWithTimeouts(session);
+      if (!includeTerminal && isTerminal(snapshot.status)) {
+        throw new Error('Work Session ' + normalized + ' is ' + snapshot.status + '.');
+      }
+      return snapshot;
+    });
   }
 
   async checkpoint(
@@ -678,12 +681,14 @@ export class WorkSessionStore {
   }
 
   async list(includeClosed = false): Promise<WorkSession[]> {
-    const principalId = this.principalId();
-    const state = await this.load();
-    const now = this.now();
-    return state.sessions
-      .filter(item => item.principalId === principalId)
-      .map(item => this.snapshotWithTimeouts(item, now))
-      .filter(item => includeClosed || (item.status !== 'closed' && item.status !== 'expired'));
+    return this.mutate(async () => {
+      const principalId = this.principalId();
+      const state = await this.load();
+      const now = this.now();
+      return state.sessions
+        .filter(item => item.principalId === principalId)
+        .map(item => this.snapshotWithTimeouts(item, now))
+        .filter(item => includeClosed || (item.status !== 'closed' && item.status !== 'expired'));
+    });
   }
 }

@@ -124,3 +124,16 @@ test('Context Capsule checkpoint stays bounded and replaces only explicit checkp
     /at most 512 characters/
   );
 });
+
+test('concurrent session polling and activity updates serialize durable reads and writes', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rwmcp-session-poll-'));
+  t.after(async () => fs.rm(root, { recursive: true, force: true }));
+  const store = new WorkSessionStore('goal-owner', { file: path.join(root, 'sessions.json') });
+  const session = await store.create({ name: 'Goal poll' });
+  await Promise.all(Array.from({ length: 12 }, () => Promise.all([
+    store.touch(session.id), store.inspect(session.id), store.list()
+  ])));
+  const result = await store.inspect(session.id);
+  assert.equal(result.status, 'active');
+  assert.equal(result.id, session.id);
+});

@@ -63,3 +63,12 @@ References reviewed 2026-12-14. These are architectural references, not dependen
 ### Remaining work
 
 This is not the native ChatGPT or Codex goal command. General model-driven replanning, independent semantic review with structured criteria, automatic final re-verification after later edits, and production-runtime integration still need implementation and real provider end-to-end acceptance. No new provider credentials, dependencies, permission grants or automatic production deployment are introduced.
+
+## Windows preview acceptance (December 14 build)
+
+From the Goal Engine source root, run npm run build and node scripts/smoke-goal-mcp.mjs.
+The smoke uses a real MCP stdio server and real tool registration, Work Session, Objective, Scheduler, Task Attempt and Goal Loop code. Its fixture provider runs two dependent operations and verifies pause/resume, unchanged run ID and deadline, and exactly one dispatch per task. It creates a temporary configuration root and removes it afterwards. It does not use real AI accounts, hardware or the active tunnel.
+
+For the installed 0.71.2-dev.20261201 Windows base, scripts/stage-goal-preview.mjs accepts the installed package path and a NEW preview directory. It verifies baseline compiled modules against the known Git source before overlaying Goal-related modules, preserving unrelated December 1 modules. It does not modify current.txt, previous.txt, settings, permission grants, services or secure tunnel. Use node scripts/smoke-goal-mcp.mjs from the preview directory to repeat the test. The manifest records source commit and module hashes. This is a local engineering preview, not an official signed/released update. Activate a production update only through the owner-managed official release process.
+
+Goal /goal start is a natural-language convention, not a built-in ChatGPT slash command. Actual ChatGPT Web usage requires the new tools to be exposed by a supported installed runtime and refreshed app tool definitions. The fixture test cannot prove real model-driven planning, provider authentication or semantic acceptance.

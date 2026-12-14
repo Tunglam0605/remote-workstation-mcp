@@ -20,6 +20,7 @@ export function buildServer(ctx: AppContext): McpServer {
     {
       instructions: [
         'AI-vendor-neutral workstation control plane.',
+        'For explicit autonomous Goal prompts, create an owner-scoped Work Session and approved task graph, then call work_goal_start. Use work_goal_status, work_goal_pause and work_goal_resume; never expand approved scope or reset budgets implicitly.',
         'When operating from ChatGPT Web, use chatgpt_web_status or workstation_identity first when connection identity or effective workstation permissions are unclear.',
         'Each directly connected workstation is an independent node with its own stable identity and Secure MCP Tunnel; never assume the current node represents another workstation.',
         'When multiple Remote Workstation apps are selected, resolve the requested target by stable device identity/name and operate through that app directly. Do not route routine multi-device work through SSH when the target has its own direct app.',

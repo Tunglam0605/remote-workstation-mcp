@@ -119,11 +119,11 @@ export class ObjectiveWaveExecutionService {
     };
   }
 
-  async executeWave(objectiveId: string, input: ObjectiveWaveExecutionInput = {}): Promise<ObjectiveWaveExecutionResult> {
+  async executeWave(objectiveId: string, input: ObjectiveWaveExecutionInput = {}, allowedGenerations?: ReadonlyMap<string, number>): Promise<ObjectiveWaveExecutionResult> {
     const limit = boundedInteger(input.limit, 16, 1, 64, 'limit');
     const maxParallel = boundedInteger(input.maxParallel, 2, 1, 4, 'maxParallel');
     const snapshot = await this.awareness.snapshot(objectiveId, limit);
-    const selected = selectWave(snapshot.plan, maxParallel);
+    const selected = selectWave(snapshot.plan.filter(item => !allowedGenerations || allowedGenerations.get(item.task.id) === item.task.generation), maxParallel);
     const results = await Promise.all(selected.map(async item => {
       try {
         await this.execution.execute(objectiveId, item.task.id);

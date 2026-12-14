@@ -110,3 +110,19 @@ test('wave execution is a no-op when scheduler awareness has no READY task', asy
   assert.deepEqual(result.selectedTaskIds, []);
   assert.match(result.note, /No scheduler-ready task/);
 });
+
+test('wave excludes unapproved task IDs and generations from autonomous selection', async () => {
+  const approved = task('task-1', 'Approved', { kind: 'engineering-workflow', workspace: 'projects', projectPath: '.', workflow: 'project.inspect', parameters: {} }, 'project.inspect');
+  const added = task('task-2', 'Added', { kind: 'engineering-workflow', workspace: 'projects', projectPath: '.', workflow: 'project.inspect', parameters: {} }, 'project.inspect');
+  const revised = task('task-3', 'Revised', { kind: 'engineering-workflow', workspace: 'projects', projectPath: '.', workflow: 'project.inspect', parameters: {} }, 'project.inspect');
+  revised.generation = 2;
+  const state = objective([approved, added, revised]);
+  const executed: string[] = [];
+  const service = new ObjectiveWaveExecutionService(
+    { snapshot: async () => ({ plan: state.tasks.map(t => aware(t, 'shared')), sessions: [], recentAttempts: [], resources: [], serialSessions: [], debugSessions: [], nodeInterlocks: [], workerProviders: [] }) },
+    { execute: async (_objectiveId, taskId) => { executed.push(taskId); state.tasks.find(t => t.id === taskId)!.status = 'succeeded'; } },
+    { get: async () => structuredClone(state) }
+  );
+  await service.executeWave(state.id, { maxParallel: 4 }, new Map([['task-1', 1], ['task-3', 1]]));
+  assert.deepEqual(executed, ['task-1']);
+});

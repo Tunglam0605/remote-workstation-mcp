@@ -602,6 +602,39 @@ export function registerCoreTools(server: McpServer, ctx: AppContext, registered
     }))
   )));
 
+  server.registerTool('work_goal_start', {
+    description: 'Start a bounded detached loop over the caller-owned approved executable Work Objective DAG. Automatically runs subsequent waves until all tasks succeed, a blocker occurs, pause is requested or a budget is reached. Does not invent tasks, retry failures or bypass policy. A completed loop is graph success, not proof of semantic acceptance; include explicit verification tasks.',
+    inputSchema: z.object({
+      workSessionId: z.string().uuid(),
+      objectiveId: z.string().uuid(),
+      maxWaves: z.number().int().min(1).max(128).default(32),
+      maxMinutes: z.number().int().min(1).max(240).default(60),
+      maxParallel: z.number().int().min(1).max(4).default(1)
+    }),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
+  }, async ({ workSessionId, objectiveId, maxWaves, maxMinutes, maxParallel }) => result(await audited(ctx.audit, 'work_goal_start', undefined, () =>
+    ctx.runInWorkSession(workSessionId, () =>
+      ctx.objectiveGoalLoop.start(objectiveId, { maxWaves, maxMinutes, maxParallel })
+    )
+  )));
+
+  server.registerTool('work_goal_status', {
+    description: 'Read loop status for a caller-owned Work Objective. Task Attempts and Task Graph remain the durable evidence.',
+    inputSchema: z.object({ workSessionId: z.string().uuid(), objectiveId: z.string().uuid() }),
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false }
+  }, async ({ workSessionId, objectiveId }) => result(await audited(ctx.audit, 'work_goal_status', undefined, () =>
+    ctx.runInWorkSession(workSessionId, () => ctx.objectiveGoalLoop.status(objectiveId))
+  )));
+
+  server.registerTool('work_goal_pause', {
+    description: 'Request a pause after the current wave. Does not preempt a running task. Resume by explicitly starting the existing objective again.',
+    inputSchema: z.object({ workSessionId: z.string().uuid(), objectiveId: z.string().uuid() }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  }, async ({ workSessionId, objectiveId }) => result(await audited(ctx.audit, 'work_goal_pause', undefined, () =>
+    ctx.runInWorkSession(workSessionId, () => ctx.objectiveGoalLoop.pause(objectiveId))
+  )));
+
+
   server.registerTool('work_objective_dispatch_wave', {
     description: 'Dispatch one bounded scheduler-ready wave and return immediately. Execution continues under durable Task Attempts; use objective attempts/timeline/summary to observe progress. This avoids keeping one MCP/ChatGPT request open for long worker runs.',
     inputSchema: z.object({

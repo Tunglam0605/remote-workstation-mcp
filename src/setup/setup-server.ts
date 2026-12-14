@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { resolveWindowsManagedRestartRoot } from './windows-managed-restart-root.js';
 import { setupHtml } from './ui.js';
+import { directGoalOwnerSummary } from '../direct-goal-owner-summary.js';
 import { OwnerExecutionBridge } from './owner-execution.js';
 import { ExecutionPolicyService } from '../execution-policy.js';
 import { ACTION_SCHEMA_VERSION, capabilitiesForPlatform, ENGINEERING_API_VERSION, SERVER_VERSION } from '../capabilities.js';
@@ -81,7 +82,7 @@ type RuntimeMode = 'Local' | 'OpenAI';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MOONLIGHT_ASSETS = new Map<string, string>([
-  ...['app.js', 'api.js', 'store.js', 'model.js', 'views.js', 'view-primitives.js', 'capability-views.js', 'admin-approval-view.js', 'system-access-views.js', 'execution-view.js', 'navigation.js', 'themes.js', 'i18n.js', 'time.js', 'translations-shell.js', 'translations-views.js', 'assets/lucide.min.js'].map(name => [name, 'text/javascript; charset=utf-8'] as [string, string]),
+  ...['app.js', 'direct-goals.js', 'api.js', 'store.js', 'model.js', 'views.js', 'view-primitives.js', 'capability-views.js', 'admin-approval-view.js', 'system-access-views.js', 'execution-view.js', 'navigation.js', 'themes.js', 'i18n.js', 'time.js', 'translations-shell.js', 'translations-views.js', 'assets/lucide.min.js'].map(name => [name, 'text/javascript; charset=utf-8'] as [string, string]),
   ...['style.css', 'integration.css', 'themes.css', 'assets/fonts.css'].map(name => [name, 'text/css; charset=utf-8'] as [string, string]),
   ...['spring', 'summer', 'autumn', 'winter', 'tet', 'hung-kings', 'reunification', 'labour-day', 'national-day'].map(id => [`assets/backgrounds/${id}.png`, 'image/png'] as [string, string]),
   ...Array.from({ length: 6 }, (_, i) => [`assets/font-${i}.woff2`, 'font/woff2'] as [string, string]),
@@ -1126,6 +1127,11 @@ export async function startSetupServer(options: SetupServerOptions = {}): Promis
         return;
       }
       const url = new URL(req.url ?? '/', `http://127.0.0.1:${boundPort}`);
+      if (url.pathname === '/direct-goals' && req.method === 'GET') {
+        const page = await fs.readFile(new URL('../../assets/moonlight/direct-goals.html', import.meta.url), 'utf8');
+        html(res, page.replace('__RWMCP_SETUP_TOKEN__', () => token));
+        return;
+      }
       if (url.pathname === '/' && req.method === 'GET') {
         html(res, setupHtml(token));
         return;
@@ -1161,6 +1167,11 @@ export async function startSetupServer(options: SetupServerOptions = {}): Promis
       }
       if (req.headers['x-rwmcp-setup-token'] !== token) {
         json(res, 403, { error: 'Invalid or missing setup token.' });
+        return;
+      }
+
+      if (url.pathname === '/api/direct-goals' && req.method === 'GET') {
+        json(res, 200, await directGoalOwnerSummary());
         return;
       }
 

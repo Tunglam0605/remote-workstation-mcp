@@ -46,6 +46,8 @@ import { ObjectiveWaveExecutionService } from './objective-wave-execution.js';
 import { ObjectiveGoalLoopService } from './objective-goal-loop.js';
 import { GoalRecoveryService } from './goal-recovery.js';
 import { GoalCheckpointStore } from './goal-checkpoint-store.js';
+import { DirectGoalStore } from './direct-goal-store.js';
+import { DirectGoalController } from './direct-goal-controller.js';
 import { ProjectSessionGroupService, ProjectSessionGroupStore } from './project-session-group.js';
 import { ProjectCoordinationService } from './project-coordination.js';
 import { TaskAttemptStore } from './task-attempt-store.js';
@@ -214,6 +216,7 @@ export async function createContext() {
   const engineeringWorkflowExecution = new EngineeringWorkflowExecutionService(engineering.workflows, workflowRuns, qualityObservations, nodeInterlocks);
   const taskWorkflowExecution = new TaskWorkflowExecutionService(taskGraphs, taskExecutor, engineeringWorkflowExecution, taskAttempts, workerProviders, workSessions, worktreeManager, executionPolicy, desktopNotifications);
   const objectiveWaveExecution = new ObjectiveWaveExecutionService(schedulerAwareness, taskWorkflowExecution, taskGraphs);
+  const directGoal = new DirectGoalController(new DirectGoalStore(), workSessions, worktreeManager, paths, new FilesystemAdapter(policy, paths), engineeringWorkflowExecution, workflowRuns);
   const objectiveGoalLoop = new ObjectiveGoalLoopService(taskGraphs, objectiveWaveExecution,
     new GoalRecoveryService(taskAttempts, workflowRuns, taskGraphs, worktreeManager, paths), new GoalCheckpointStore());
   process.once('beforeExit', () => {
@@ -264,6 +267,7 @@ export async function createContext() {
     taskWorkflowExecution,
     objectiveWaveExecution,
     objectiveGoalLoop,
+    directGoal,
     reconciledWorkTasks,
     scopeWorkSession,
     runInWorkSession,

@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { DirectGoalController } from '../src/direct-goal-controller.js';
+import { DirectGoalStore, directSpec } from '../src/direct-goal-store.js';
+import { classifyDirectFailure } from '../src/direct-goal-failure.js';
+import { requiredScopeForTool } from '../src/security/request-principal.js';
+
+const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
+async function fixture(t:test.TestContext){
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'direct-goal-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const repo=path.join(root,'repo'),wt=path.join(root,'wt');
+  await fs.mkdir(repo);await fs.mkdir(wt);
+  await fs.writeFile(path.join(wt,'source.c'),'bad');
+  await fs.writeFile(path.join(wt,'test.c'),'assertion');
+  const sessionId=randomUUID(), principalId='owner';
+  const store=new DirectGoalStore(path.join(root,'state'));
+  const records=new Map<string,any>();
+  let failure:unknown={error:'static assertion failed: HIGH_LIMIT'};
+  const sessions={inspect:async(id:string)=>{if(id!==sessionId)throw new Error('not owned');return {principalId};}};
+  const trees={status:async()=>({workspace:'w',repoPath:'repo',worktreePath:'wt'})};
+  const paths={resolveExisting:async(_w:string,p:string)=>fs.realpath(path.resolve(root,p))};
+  const files={
+    read:async(_w:string,p:string)=>{const content=await fs.readFile(path.resolve(root,p),'utf8');return {content,sha256:sha(content),bytes:content.length};},
+    patch:async(_w:string,p:string,find:string,replace:string,n:number,expected:string)=>{
+      const f=path.resolve(root,p),current=await fs.readFile(f,'utf8');assert.equal(sha(current),expected);assert.equal(current.split(find).length-1,n);
+      const next=current.replace(find,replace);await fs.writeFile(f,next);return {replacements:n,sha256:sha(next)};
+    }
+  };
+  const workflows={run:async(w:string,p:string,workflow:string)=>{
+    const start=new Date().toISOString();
+    const good=(await fs.readFile(path.join(wt,'source.c'),'utf8'))==='good';
+    const id=randomUUID(),status=good?'succeeded':'failed';
+    const r={id,principalId,workSessionId:sessionId,workspace:w,projectPath:p,workflow,status,startedAt:start,endedAt:new Date().toISOString()};
+    records.set(id,r);return {status,workflowRun:r,steps:good?[]:[failure]};
+  }};
+  const runs={get:async(id:string)=>{const r=records.get(id);if(!r)throw new Error('missing');return r;}};
+  const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs);
+  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria:[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:5});
+  const start=await goal.start(sessionId,spec);
+  return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;}};
+}
+
+test('direct loop records real action boundaries, source failure, exact edit and evidence-gated completion',async t=>{
+  const f=await fixture(t);
+  await assert.rejects(f.goal.complete(f.ref),/ACCEPTANCE_MISSING/);
+  let s=await f.goal.verify(f.ref,'build');
+  assert.equal(s.actions[0]?.failure,'source');assert.equal(s.state,'active');
+  s=await f.goal.edit(f.ref,'source.c','bad','good',sha('bad'));
+  assert.equal(s.actions[1]?.status,'succeeded');
+  s=await f.goal.verify(f.ref,'build');assert.equal(s.evidence.length,1);
+  const done=await f.goal.complete(f.ref);
+  assert.equal(done.state,'completed');assert.equal(done.actions.length,3);
+  assert.equal(done.actions[0]?.status,'failed');assert.equal(done.actions[2]?.status,'succeeded');
+  assert.equal(await fs.readFile(path.join(f.wt,'test.c'),'utf8'),'assertion');
+  assert.equal((await f.make().status(f.ref.sessionId)).run?.state,'completed');
+});
+
+test('environment failure blocks and cannot dispatch a repair, all tool scopes registered',async t=>{
+  const f=await fixture(t);f.setFailure({error:'PlatformIO Core CLI is unavailable.'});
+  const s=await f.goal.verify(f.ref,'build');assert.equal(s.state,'blocked');assert.equal(s.actions[0]?.failure,'environment');
+  await assert.rejects(f.goal.edit(f.ref,'source.c','bad','good',sha('bad')),/NOT_ACTIVE/);
+  for(const name of ['start','status','edit','verify','checkpoint','pause','resume','complete'])assert.ok(requiredScopeForTool('work_direct_goal_'+name));
+});
+
+test('stale evidence and protected file changes refuse completion',async t=>{
+  const f=await fixture(t);
+  await f.goal.edit(f.ref,'source.c','bad','good',sha('bad'));await f.goal.verify(f.ref,'build');
+  await fs.writeFile(path.join(f.wt,'source.c'),'external');
+  await assert.rejects(f.goal.complete(f.ref),/ACCEPTANCE_MISSING_OR_STALE/);
+  await fs.writeFile(path.join(f.wt,'test.c'),'weakened');
+  await assert.rejects(f.goal.complete(f.ref),/PROTECTED_FILE_CHANGED/);
+});
+test('pause/resume preserves run, deadline, actions and rejects foreign session',async t=>{
+  const f=await fixture(t);await f.goal.checkpoint(f.ref,'inspect');await f.goal.pause(f.ref);
+  const s=await f.make().resume(f.ref);assert.equal(s.runId,f.start.runId);assert.equal(s.deadlineAt,f.start.deadlineAt);assert.equal(s.actions.length,1);
+  await assert.rejects(f.goal.status(randomUUID()),/not owned/);
+  await assert.rejects(f.goal.edit(f.ref,'test.c','assertion','x',sha('assertion')),/EDIT_NOT_APPROVED/);
+});
+test('crash-reserved action requires explicit acknowledgement, never replay',async t=>{
+  const f=await fixture(t);
+  await f.store.update('owner',f.ref.sessionId,old=>({...old!,revision:old!.revision+1,actions:[{id:randomUUID(),kind:'edit',target:'source.c',startedAt:new Date().toISOString(),status:'pending'}]}));
+  const restarted=f.make();assert.equal((await restarted.status(f.ref.sessionId)).interrupted,true);
+  await assert.rejects(restarted.resume(f.ref),/ACKNOWLEDGEMENT_REQUIRED/);
+  const s=await restarted.resume(f.ref,true);assert.equal(s.actions[0]?.status,'uncertain');assert.equal(await fs.readFile(path.join(f.wt,'source.c'),'utf8'),'bad');
+});
+test('budget prevents additional actions; unknown diagnostic fails closed',async t=>{
+  const f=await fixture(t);
+  for(let n=0;n<8;n++)await f.goal.checkpoint(f.ref,'next');
+  await assert.rejects(f.goal.checkpoint(f.ref,'next'),/BUDGET_EXHAUSTED/);
+  assert.equal(classifyDirectFailure({error:'exit code 1'}),'unknown');
+  assert.equal(classifyDirectFailure({error:'permission denied'}),'policy');
+});
+test('manifest rejects traversal and duplicate protected/editable files',()=>{
+  const v={objective:'x',editableFiles:['../outside'],protectedFiles:['test.c'],criteria:[{id:'b',description:'test',workflow:'firmware.build'}]};
+  assert.equal(directSpec.safeParse(v).success,false);
+  assert.equal(directSpec.safeParse({...v,editableFiles:['TEST.C']}).success,false);
+});
+
+// A read-only owner-local view must never return goal source or diagnostic payload.
+test('owner monitor returns bounded summary and handles missing store',async t=>{
+  const {directGoalOwnerSummary}=await import('../src/direct-goal-owner-summary.js');
+  const f=await fixture(t);
+  await f.goal.verify(f.ref,'build');
+  const root=path.join(path.dirname(f.wt),'state');
+  const summary=await directGoalOwnerSummary(root);
+  assert.equal(summary.goals.length,1);
+  assert.equal(summary.goals[0]?.lastFailure,'source');
+  assert.equal(summary.goals[0]?.actions,1);
+  assert.equal('detail' in summary.goals[0]!,false);
+  assert.equal((await directGoalOwnerSummary(path.join(root,'absent'))).goals.length,0);
+});
+test('scope checks reject read-only principal for edit and verify before side effects',async t=>{
+  const {runAsPrincipal}=await import('../src/security/request-principal.js');
+  const f=await fixture(t);
+  await runAsPrincipal({id:'owner',type:'test',scopes:['workstation.read'],authenticated:true},async()=>{
+    await assert.rejects(f.goal.edit(f.ref,'source.c','bad','good',sha('bad')),/workstation.write/);
+    await assert.rejects(f.goal.verify(f.ref,'build'),/workstation.execute/);
+  });
+  assert.equal((await f.goal.status(f.ref.sessionId)).run?.actions.length,0);
+});

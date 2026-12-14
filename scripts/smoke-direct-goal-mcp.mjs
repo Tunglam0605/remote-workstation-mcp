@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn, execFileSync } from 'node:child_process';
+import readline from 'node:readline';
+
+const script=fileURLToPath(import.meta.url);
+const runtime=path.resolve(process.argv[3]??path.join(path.dirname(script),'..'));
+const load=name=>import(pathToFileURL(path.join(runtime,'dist',name)).href);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+if(process.argv[2]==='--child'){
+  const root=process.env.DIRECT_SMOKE_ROOT;
+  assert.ok(root&&process.cwd()===root&&process.env.LOCALAPPDATA===root&&process.env.XDG_CONFIG_HOME===root);
+  const {createContext}=await load('context.js');
+  const {buildServer}=await load('server.js');
+  const {StdioTransportProvider}=await load('transports/stdio.js');
+  const ctx=await createContext();
+  // No fixture worker or external AI provider is registered or dispatched by this test.
+  await new StdioTransportProvider().start(()=>buildServer(ctx));
+}else{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'rwmcp-direct-wire-'));
+  const cmake=process.env.DIRECT_TEST_CMAKE??'C:/Espressif/tools/cmake/4.0.3/bin/cmake.exe';
+  const ninja=process.env.DIRECT_TEST_NINJA??'C:/Espressif/tools/ninja/1.12.1/ninja.exe';
+  const gcc=process.env.DIRECT_TEST_CC??path.join(process.env.USERPROFILE??os.homedir(),'.platformio/packages/toolchain-gccmingw32/bin/gcc.exe');
+  const exec=(exe,args,cwd)=>execFileSync(exe,args,{cwd,encoding:'utf8',windowsHide:true,timeout:30000,stdio:['ignore','pipe','pipe']});
+  let proc,stderr='',seq=0; const pending=new Map();
+  try{
+    for(const tool of [cmake,ninja,gcc])await fs.access(tool);
+    const workspace=path.join(root,'workspace'),repo=path.join(workspace,'fixture');
+    await fs.mkdir(path.join(repo,'.rwmcp'),{recursive:true});await fs.mkdir(path.join(repo,'src'));await fs.mkdir(path.join(repo,'include'));
+    const bad='#pragma once\n#define CLAMP_VALUE(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (lo) : (v)))\n';
+    const good=bad.replace('> (hi) ? (lo)','> (hi) ? (hi)');
+    const tests='#include "limit.h"\n#include <stdio.h>\ntypedef char check_low[(CLAMP_VALUE(-1,0,100)==0)?1:-1];\ntypedef char check_mid[(CLAMP_VALUE(50,0,100)==50)?1:-1];\ntypedef char check_high[(CLAMP_VALUE(120,0,100)==100)?1:-1];\nint main(void) { if(CLAMP_VALUE(-1,0,100)!=0 || CLAMP_VALUE(50,0,100)!=50 || CLAMP_VALUE(120,0,100)!=100) return 1; puts("CLAMP_ASSERTIONS_3_PASS"); return 0; }\n';
+    await fs.writeFile(path.join(repo,'include','limit.h'),bad);
+    await fs.writeFile(path.join(repo,'src','acceptance.c'),tests);
+    await fs.writeFile(path.join(repo,'CMakeLists.txt'),'cmake_minimum_required(VERSION 3.15)\nproject(goal_fixture C)\nadd_executable(goal_check src/acceptance.c)\ntarget_include_directories(goal_check PRIVATE include)\nadd_custom_command(TARGET goal_check POST_BUILD COMMAND $<TARGET_FILE:goal_check>)\n');
+    await fs.writeFile(path.join(repo,'.gitignore'),'build/\n');
+    await fs.writeFile(path.join(repo,'.rwmcp','project.yaml'),JSON.stringify({version:1,id:'direct-compiler-fixture',kind:'generic',firmware:{buildProvider:'cmake',buildDir:'build'}}));
+    exec('git',['init','-q'],repo);exec('git',['config','core.autocrlf','false'],repo);exec('git',['add','.'],repo);
+    exec('git',['-c','user.name=Direct Goal Acceptance','-c','user.email=goal-test@localhost','commit','-qm','test: seed clamp source fault'],repo);
+    const policy=path.join(root,'policy.yaml'),hosts=path.join(root,'hosts.yaml');
+    await fs.writeFile(policy,JSON.stringify({version:1,mode:'workspace',workspaces:[{id:'smoke',root:workspace}],process:{allowExecutables:['git'],inheritEnv:['PATH','HOME','LANG','TEMP','TMP'],maxRuntimeMs:60000}}));
+    await fs.writeFile(hosts,JSON.stringify({version:1,hosts:[]}));
+    const env={
+      ...Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(RWMCP_|OPENAI_|CODEX_|ANTIGRAVITY_|GOOGLE_|CLOUDFLARED_|MCP_)/i.test(k))),
+      LOCALAPPDATA:root,APPDATA:root,XDG_CONFIG_HOME:root,RWMCP_POLICY:policy,RWMCP_HOSTS:hosts,RWMCP_LEASE:path.join(root,'no-lease.json'),RWMCP_AUDIT:path.join(root,'audit.jsonl'),
+      RWMCP_CLIENT_ID:'direct-wire-test',RWMCP_CLIENT_TYPE:'mcp-client',DIRECT_SMOKE_ROOT:root,
+      PATH:[path.dirname(cmake),path.dirname(ninja),path.dirname(gcc),process.env.PATH].join(path.delimiter)
+    };
+    proc=spawn(process.execPath,[script,'--child',runtime],{cwd:root,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
+    proc.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-6000)});
+    proc.on('exit',code=>{for(const p of pending.values())p.reject(new Error('Child exited '+code+' '+stderr));});
+    readline.createInterface({input:proc.stdout}).on('line',line=>{
+      let msg;try{msg=JSON.parse(line)}catch{return}const item=pending.get(msg.id);
+      if(item){pending.delete(msg.id);msg.error?item.reject(new Error(JSON.stringify(msg.error))):item.resolve(msg.result)}
+    });
+    const rpc=(method,params)=>new Promise((resolve,reject)=>{
+      const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(new Error('RPC timeout '+method+' '+stderr));},30000);
+      pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}});
+      proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
+    });
+    const tool=async(name,args)=>{
+      const v=await rpc('tools/call',{name,arguments:args});
+      if(v.isError)throw new Error(name+': '+JSON.stringify(v.content));
+      return v.structuredContent??JSON.parse(v.content[0].text);
+    };
+    const init=await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'direct-goal-wire-smoke',version:'1.0.0'}});
+    proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
+    const names=new Set();let cursor;
+    do{const page=await rpc('tools/list',cursor?{cursor}:{});for(const t of page.tools)names.add(t.name);cursor=page.nextCursor;}while(cursor);
+    for(const n of ['start','status','edit','verify','checkpoint','pause','resume','complete'])assert.ok(names.has('work_direct_goal_'+n),n);
+    const {session}=await tool('work_session_create',{name:'Direct compiler smoke',workspace:'smoke',projectPath:'fixture'});
+    const wt=await tool('work_session_worktree_prepare',{sessionId:session.id,workspace:'smoke',repoPath:'fixture'});
+    const wtAbs=path.join(workspace,wt.worktreePath);
+    exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
+    const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:['include/limit.h'],protectedFiles:['src/acceptance.c','CMakeLists.txt','.rwmcp/project.yaml'],criteria:[{id:'compile-test',description:'Compile and execute all three assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:3}});
+    const ref={sessionId:session.id,runId:start.runId};
+    await assert.rejects(tool('work_direct_goal_complete',ref),/ACCEPTANCE_MISSING/);
+    const failed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
+    assert.equal(failed.state,'active',JSON.stringify(failed.actions.at(-1)));assert.equal(failed.actions.at(-1).failure,'source');
+    await tool('work_direct_goal_checkpoint',{...ref,nextAction:'Repair upper-bound branch only'});
+    await tool('work_direct_goal_pause',ref);
+    const resumed=await tool('work_direct_goal_resume',ref);
+    assert.equal(resumed.runId,start.runId);assert.equal(resumed.deadlineAt,start.deadlineAt);assert.equal(resumed.actions.length,2);
+    const read=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/include/limit.h'});
+    // This explicit patch is supplied by the client (ChatGPT-authored test), never a worker.
+    const edited=await tool('work_direct_goal_edit',{...ref,file:'include/limit.h',find:'> (hi) ? (lo)',replace:'> (hi) ? (hi)',expectedSha256:read.sha256});
+    assert.equal(edited.actions.at(-1).status,'succeeded',JSON.stringify(edited.actions.at(-1)));
+    const passed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
+    assert.equal(passed.actions.at(-1).status,'succeeded',JSON.stringify(passed.actions.at(-1)));
+    const done=await tool('work_direct_goal_complete',ref);
+    assert.equal(done.state,'completed');assert.equal(done.evidence.length,1);
+    const status=await tool('work_direct_goal_status',{sessionId:session.id});
+    assert.equal(status.run.state,'completed');
+    assert.equal(await fs.readFile(path.join(wtAbs,'src','acceptance.c'),'utf8'),tests);
+    assert.equal(await fs.readFile(path.join(wtAbs,'include','limit.h'),'utf8'),good);
+    assert.equal(await fs.readFile(path.join(repo,'include','limit.h'),'utf8'),bad);
+    assert.equal(exec(path.join(wtAbs,'build','goal_check.exe'),[],wtAbs).trim(),'CLAMP_ASSERTIONS_3_PASS');
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,realCompiler:true},null,2));
+  }finally{
+    if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
+    await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});
+  }
+}

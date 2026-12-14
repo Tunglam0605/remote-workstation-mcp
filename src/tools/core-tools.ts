@@ -7,6 +7,7 @@ import { resolveCapabilityReadiness } from '../capability-readiness.js';
 import { CONCURRENCY_OPERATIONS } from '../concurrency-policy.js';
 import { engineeringWorkflowIdSchema, objectiveWorkflowParametersSchema } from '../engineering-workflow-contract.js';
 import { audited } from '../security/audit.js';
+import { registerDirectGoalTools } from './direct-goal-tools.js';
 import { currentPrincipal } from '../security/request-principal.js';
 import { describeCapabilityToolExposure, describeOpenAiToolExposure, describeOpenAiToolPackCatalog, OPENAI_TOOL_PACK_SELECTION_POLICY } from '../tool-exposure.js';
 import { EXECUTION_TARGET_MODES } from '../setup/settings.js';
@@ -601,6 +602,8 @@ export function registerCoreTools(server: McpServer, ctx: AppContext, registered
       note: 'Scheduler awareness reports live contention and session/worktree state. It is not permission to execute; policy, typed workflow validation, resource leases and node interlocks remain authoritative at execution time.'
     }))
   )));
+
+  registerDirectGoalTools(server, ctx);
 
   server.registerTool('work_goal_start', {
     description: 'Start a bounded detached loop over the caller-owned approved executable Work Objective DAG. Automatically runs subsequent waves until all tasks succeed, a blocker occurs, pause is requested or a budget is reached. Optional explicit repairRules permit bounded insertion of source-edit repairs after failed isolated software verification; acceptanceTaskIds require current durable verification evidence. Never bypasses policy or replays hardware.',

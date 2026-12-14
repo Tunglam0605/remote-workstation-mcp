@@ -1,0 +1,211 @@
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { DirectGoalStore, directSpec, type DirectState, type DirectSpec, type DirectAction } from './direct-goal-store.js';
+import { classifyDirectFailure } from './direct-goal-failure.js';
+import { assertToolScope } from './security/request-principal.js';
+import type { WorkSessionStore } from './work-session.js';
+import type { WorktreeManager } from './worktree-manager.js';
+import type { PathGuard } from './security/path-guard.js';
+import type { FilesystemAdapter } from './adapters/filesystem.js';
+import type { EngineeringWorkflowExecutionService } from './engineering-workflow-execution.js';
+import type { WorkflowRunStore } from './workflow-run-store.js';
+
+type Identity = { principalId:string; sessionId:string; workspace:string; worktreePath:string };
+type GoalRef = { sessionId:string; runId:string };
+const digest=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
+const now=()=>new Date().toISOString();
+const concise=(v:unknown)=>String(v).replace(/(?:bearer\s+|(?:token|password|api[_-]?key|secret)\s*[:=]\s*)[^\s,;]+/gi,'[redacted]').slice(0,2048);
+
+export class DirectGoalController {
+  private readonly active = new Set<string>();
+  constructor(
+    private readonly store:DirectGoalStore,
+    private readonly sessions:Pick<WorkSessionStore,'inspect'>,
+    private readonly trees:Pick<WorktreeManager,'status'>,
+    private readonly paths:Pick<PathGuard,'resolveExisting'>,
+    private readonly files:Pick<FilesystemAdapter,'read'|'patch'>,
+    private readonly workflows:Pick<EngineeringWorkflowExecutionService,'run'>,
+    private readonly runs:Pick<WorkflowRunStore,'get'>
+  ) {}
+
+  private async identity(sessionId:string):Promise<Identity> {
+    const session=await this.sessions.inspect(sessionId,false);
+    const tree=await this.trees.status(sessionId);
+    if(!tree.workspace||!tree.worktreePath||!tree.repoPath||tree.worktreePath===tree.repoPath) throw new Error('DIRECT_GOAL_ISOLATED_WORKTREE_REQUIRED');
+    const [a,b]=await Promise.all([this.paths.resolveExisting(tree.workspace,tree.worktreePath),this.paths.resolveExisting(tree.workspace,tree.repoPath)]);
+    const rel=path.relative(b,a);
+    if(!rel||(!rel.startsWith('..'+path.sep)&&rel!=='..'&&!path.isAbsolute(rel))) throw new Error('DIRECT_GOAL_ISOLATED_WORKTREE_REQUIRED');
+    return {principalId:session.principalId,sessionId,workspace:tree.workspace,worktreePath:tree.worktreePath};
+  }
+  private check(s:DirectState|undefined,i:Identity,runId:string):DirectState {
+    if(!s||s.runId!==runId) throw new Error('DIRECT_GOAL_RUN_MISMATCH');
+    if(s.workspace!==i.workspace||s.worktreePath!==i.worktreePath) throw new Error('DIRECT_GOAL_WORKTREE_CHANGED');
+    return s;
+  }
+  private key(i:Identity){return JSON.stringify([i.principalId,i.sessionId]);}
+  private async exclusive<T>(i:Identity,fn:()=>Promise<T>):Promise<T>{
+    const key=this.key(i); if(this.active.has(key))throw new Error('DIRECT_GOAL_ACTION_ACTIVE');
+    this.active.add(key); try{return await fn();}finally{this.active.delete(key);}
+  }
+  private async fileHash(i:Identity,file:string):Promise<string>{
+    const root=await this.paths.resolveExisting(i.workspace,i.worktreePath);
+    const expected=path.resolve(root,file);
+    const actual=await this.paths.resolveExisting(i.workspace,path.join(i.worktreePath,file));
+    if(path.relative(expected,actual)!=='')throw new Error('DIRECT_GOAL_FILE_ALIAS_OR_ESCAPE');
+    const info=await fs.lstat(expected);
+    if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1)throw new Error('DIRECT_GOAL_REGULAR_FILE_REQUIRED');
+    return (await this.files.read(i.workspace,path.join(i.worktreePath,file))).sha256;
+  }
+  private async snapshot(i:Identity,spec:DirectSpec,protectedHashes?:Record<string,string>){
+    const items:Record<string,string>=Object.create(null);
+    for(const file of [...spec.editableFiles,...spec.protectedFiles].sort())items[file]=await this.fileHash(i,file);
+    for(const file of spec.protectedFiles)if(protectedHashes&&items[file]!==protectedHashes[file])throw new Error('DIRECT_GOAL_PROTECTED_FILE_CHANGED: '+file);
+    return {hash:digest(JSON.stringify(items)),protectedHashes:Object.fromEntries(spec.protectedFiles.map(f=>[f,items[f]!]))};
+  }
+  async start(sessionId:string,input:DirectSpec){
+    const i=await this.identity(sessionId),spec=directSpec.parse(input);
+    return this.exclusive(i,async()=>{
+      const initial=await this.snapshot(i,spec);
+      return this.store.update(i.principalId,i.sessionId,old=>{
+        if(old)throw new Error('DIRECT_GOAL_SESSION_ALREADY_HAS_RUN: resume or create a new work session.');
+        return {version:1,...i,runId:randomUUID(),spec,state:'active',revision:0,startedAt:now(),
+          deadlineAt:new Date(Date.now()+spec.maxMinutes*60000).toISOString(),protectedHashes:initial.protectedHashes,
+          actions:[],evidence:[],nextAction:'ChatGPT: inspect the approved files, implement or verify using direct goal tools.'};
+      });
+    });
+  }
+  async status(sessionId:string){
+    const session=await this.sessions.inspect(sessionId,true);
+    const s=await this.store.get(session.principalId,sessionId);
+    if(!s)return {run:null,executionMode:'chatgpt-direct',note:'No direct goal in this session.'};
+    return {run:s,executionMode:'chatgpt-direct',
+      interrupted:s.actions.some(a=>a.status==='pending')&&!this.active.has(JSON.stringify([session.principalId,sessionId])),
+      deadlineReached:Date.now()>=Date.parse(s.deadlineAt),remainingActions:s.spec.maxActions-s.actions.length,
+      note:'ChatGPT is the sole planner. No autonomous model invocation; continue in this turn or explicitly resume in a later turn.'};
+  }
+  private usable(s:DirectState){
+    if(s.state!=='active')throw new Error('DIRECT_GOAL_NOT_ACTIVE: '+s.state);
+    if(s.actions.some(a=>a.status==='pending'))throw new Error('DIRECT_GOAL_PENDING_ACTION: reconcile before resuming.');
+    if(Date.now()>=Date.parse(s.deadlineAt)||s.actions.length>=s.spec.maxActions)throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
+  }
+  private async reserve(i:Identity,ref:GoalRef,kind:DirectAction['kind'],target:string,validate:(s:DirectState)=>void){
+    const actionId=randomUUID();
+    const s=await this.store.update(i.principalId,i.sessionId,old=>{
+      const v=this.check(old,i,ref.runId); this.usable(v);validate(v);
+      v.actions.push({id:actionId,kind,target,startedAt:now(),status:'pending'});v.revision++;
+      return v;
+    });
+    return {s,actionId};
+  }
+  private async finish(i:Identity,ref:GoalRef,id:string,patch:Partial<DirectAction>,apply:(s:DirectState)=>void){
+    return this.store.update(i.principalId,i.sessionId,old=>{
+      const s=this.check(old,i,ref.runId),a=s.actions.find(x=>x.id===id);
+      if(!a||a.status!=='pending')throw new Error('DIRECT_GOAL_ACTION_MISMATCH');
+      Object.assign(a,patch,{endedAt:now()});apply(s);s.revision++;
+      return s;
+    });
+  }
+  async edit(ref:GoalRef,file:string,find:string,replace:string,expectedSha256:string){
+    assertToolScope('fs_patch');
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>{
+      const {s,actionId}=await this.reserve(i,ref,'edit',file,v=>{
+        if(!v.spec.editableFiles.includes(file))throw new Error('DIRECT_GOAL_EDIT_NOT_APPROVED');
+        if(!/^[a-f0-9]{64}$/.test(expectedSha256)||!find||find===replace)throw new Error('DIRECT_GOAL_INVALID_EDIT');
+      });
+      try{
+        await this.snapshot(i,s.spec,s.protectedHashes);
+        const out=await this.files.patch(i.workspace,path.join(i.worktreePath,file),find,replace,1,expectedSha256);
+        await this.snapshot(i,s.spec,s.protectedHashes);
+        return await this.finish(i,ref,actionId,{status:'succeeded',detail:'Patched SHA256 '+out.sha256},v=>{
+          v.evidence=[];v.nextAction='Run the approved verification criteria against the changed source.';
+        });
+      }catch(e){
+        return this.finish(i,ref,actionId,{status:'uncertain',detail:concise(e)},v=>{
+          v.evidence=[];v.state='interrupted';v.reason='Inspect file state after unsuccessful edit; no automatic replay.';
+          v.nextAction='Inspect the worktree and explicitly acknowledge uncertain action before resuming.';
+        });
+      }
+    });
+  }
+  async verify(ref:GoalRef,criterionId:string){
+    assertToolScope('engineering_workflow_run');
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>{
+      const {s,actionId}=await this.reserve(i,ref,'verify',criterionId,v=>{
+        if(!v.spec.criteria.some(c=>c.id===criterionId))throw new Error('DIRECT_GOAL_CRITERION_UNKNOWN');
+      });
+      const criterion=s.spec.criteria.find(c=>c.id===criterionId)!;
+      try{
+        const before=await this.snapshot(i,s.spec,s.protectedHashes);
+        const out=await this.workflows.run(i.workspace,i.worktreePath,criterion.workflow,
+          criterion.platformioEnvironment?{platformioEnvironment:criterion.platformioEnvironment}:{});
+        const after=await this.snapshot(i,s.spec,s.protectedHashes);
+        const id=(out.workflowRun as {id?:string}|undefined)?.id;
+        if(!id)throw new Error('DIRECT_GOAL_WORKFLOW_EVIDENCE_MISSING');
+        const record=await this.runs.get(id);
+        if(record.principalId!==i.principalId||record.workSessionId!==i.sessionId||record.workspace!==i.workspace||
+          record.projectPath!==i.worktreePath||record.workflow!==criterion.workflow||!record.endedAt||
+          Date.parse(record.startedAt)<Date.parse(s.actions.at(-1)!.startedAt))throw new Error('DIRECT_GOAL_WORKFLOW_EVIDENCE_MISMATCH');
+        const ok=out.status==='succeeded'&&record.status==='succeeded'&&before.hash===after.hash;
+        const failure=ok?undefined:before.hash!==after.hash?'unknown':classifyDirectFailure(out.steps??out);
+        const detail=ok?'Typed workflow succeeded; approved manifest unchanged.':concise(JSON.stringify(out.steps??out.status));
+        return await this.finish(i,ref,actionId,{status:ok?'succeeded':'failed',detail,workflowRunId:id,snapshot:after.hash,...(failure?{failure}:{})},v=>{
+          v.evidence=v.evidence.filter(e=>e.criterionId!==criterionId&&e.snapshot===after.hash);
+          if(ok){v.evidence.push({criterionId,workflowRunId:id,snapshot:after.hash,actionId});v.nextAction='Verify remaining criteria or complete the goal.';}
+          else if(failure==='source'){v.nextAction='ChatGPT: diagnose and edit approved source files, then verify again.';}
+          else {v.state='blocked';v.reason='Verification '+failure+' failure; do not automatically edit source.';v.nextAction='Inspect the diagnostic and resolve the blocker explicitly.';}
+        });
+      }catch(e){
+        return this.finish(i,ref,actionId,{status:'uncertain',detail:concise(e)},v=>{
+          v.evidence=[];v.state='interrupted';v.reason='Verification outcome not established.';v.nextAction='Inspect evidence and explicitly resume; do not replay automatically.';
+        });
+      }
+    });
+  }
+  async checkpoint(ref:GoalRef,nextAction:string){
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
+      const s=this.check(old,i,ref.runId);this.usable(s);
+      s.actions.push({id:randomUUID(),kind:'checkpoint',target:'context',status:'succeeded',startedAt:now(),endedAt:now()});
+      s.nextAction=nextAction;s.revision++;return s;
+    }));
+  }
+  async pause(ref:GoalRef){
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
+      const s=this.check(old,i,ref.runId);this.usable(s);s.state='paused';s.revision++;return s;
+    }));
+  }
+  async resume(ref:GoalRef,acknowledgeUncertain=false){
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
+      const s=this.check(old,i,ref.runId);
+      if(s.state==='completed'||s.state==='budget-exhausted')throw new Error('DIRECT_GOAL_TERMINAL');
+      if(Date.now()>=Date.parse(s.deadlineAt)||s.actions.length>=s.spec.maxActions)throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
+      if(s.actions.some(a=>a.status==='pending'||a.status==='uncertain')&&!acknowledgeUncertain)throw new Error('DIRECT_GOAL_ACKNOWLEDGEMENT_REQUIRED');
+      const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
+      for(const a of s.actions)if(a.status==='pending'){a.status='uncertain';a.endedAt=now();a.detail='Interrupted; explicitly acknowledged without replay.';}
+      s.evidence=s.evidence.filter(e=>e.snapshot===snapshot.hash);
+      s.state='active';delete s.reason;s.revision++;return s;
+    }));
+  }
+  async complete(ref:GoalRef){
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
+      const s=this.check(old,i,ref.runId);
+      if(s.state!=='active'||s.actions.some(a=>a.status==='pending'))throw new Error('DIRECT_GOAL_NOT_ACTIVE');
+      if(Date.now()>=Date.parse(s.deadlineAt))throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
+      const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
+      for(const c of s.spec.criteria){
+        const e=s.evidence.find(e=>e.criterionId===c.id&&e.snapshot===snapshot.hash);
+        if(!e)throw new Error('DIRECT_GOAL_ACCEPTANCE_MISSING_OR_STALE: '+c.id);
+        const r=await this.runs.get(e.workflowRunId);
+        if(r.status!=='succeeded'||r.principalId!==i.principalId||r.workSessionId!==i.sessionId||r.workspace!==i.workspace||
+          r.projectPath!==i.worktreePath||r.workflow!==c.workflow||!r.endedAt)throw new Error('DIRECT_GOAL_ACCEPTANCE_INVALID: '+c.id);
+      }
+      s.state='completed';s.nextAction='Report scoped verification evidence; semantic acceptance remains a ChatGPT review.';s.revision++;return s;
+    }));
+  }
+}

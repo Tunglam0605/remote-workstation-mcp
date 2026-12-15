@@ -269,3 +269,7 @@ The normal MCP server stays bound to loopback. Temporary direct data-plane liste
 If neither direct path works, the control-plane relay uses each node's existing authenticated MCP tunnel rather than opening a new public listener. Relay chunks are bounded and individually hashed, while final acceptance still depends on the destination's local workspace write policy and full-file integrity contract.
 
 The data plane does not grant access to another node. Each destination still enforces its own local workspace policy and write permission.
+
+## Project snapshots and remote build
+
+See [Cross-node engineering](CROSS_NODE_BUILD.md) for the bounded project ZIP workflows and remote Keil build sequence.

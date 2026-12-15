@@ -1,3 +1,4 @@
+import { ProjectBundleAdapter } from '../adapters/engineering/project-bundle.js';
 import { ArtifactIntegrityAdapter } from '../adapters/engineering/artifact-integrity.js';
 import { ArtifactTransferAdapter } from '../adapters/engineering/artifact-transfer.js';
 import type { EngineeringCommandRunner } from '../adapters/engineering/command-runner.js';
@@ -94,6 +95,8 @@ export function createEngineeringServices(deps: EngineeringServicesDependencies)
     platformio,
     stm32Svd
   );
+
+  for (const contribution of new ProjectBundleAdapter(policy, paths).contributions()) workflows.registerContribution(contribution);
 
   return {
     resources,

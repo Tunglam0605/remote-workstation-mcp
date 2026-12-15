@@ -91,7 +91,7 @@ try {
   }
   Complete-RwmcpLifecycleTransaction -Epoch 4 | Out-Null
   if ((Get-RwmcpLifecycleState).state -ne 'SUCCEEDED') { throw 'Valid replacement did not complete.' }
-  if (@(Get-ChildItem -LiteralPath (Split-Path -Parent $path) -Filter 'lifecycle-state.json.*').Count) {
+  if (@(Get-ChildItem -LiteralPath (Split-Path -Parent $path) | Where-Object { $_.Name.StartsWith('lifecycle-state.json.', [StringComparison]::OrdinalIgnoreCase) }).Count) {
     throw 'Successful replacement left temporary journal files.'
   }
 

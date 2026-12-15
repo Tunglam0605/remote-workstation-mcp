@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DirectGoalStore, directSpec, type DirectState, type DirectSpec, type DirectAction } from './direct-goal-store.js';
-import { classifyDirectFailure } from './direct-goal-failure.js';
+import { describeDirectFailure } from './direct-goal-failure.js';
 import { describeDirectContinuation } from './direct-goal-continuation.js';
 import { dependenciesSatisfied, dependentClosure } from './direct-goal-graph.js';
 import { assertToolScope } from './security/request-principal.js';
@@ -270,8 +270,10 @@ export class DirectGoalController {
           record.projectPath!==i.worktreePath||record.workflow!==criterion.workflow||!record.endedAt||
           Date.parse(record.startedAt)<Date.parse(s.actions.at(-1)!.startedAt))throw new Error('DIRECT_GOAL_WORKFLOW_EVIDENCE_MISMATCH');
         const ok=out.status==='succeeded'&&record.status==='succeeded'&&before.hash===after.hash;
-        const failure=ok?undefined:before.hash!==after.hash?'unknown':classifyDirectFailure(out.steps??out);
-        const detail=ok?'Typed workflow succeeded; approved manifest unchanged.':concise(JSON.stringify(out.steps??out.status));
+        const diagnostic=ok?undefined:describeDirectFailure(out.steps??out);
+        const failure=ok?undefined:before.hash!==after.hash?'unknown':diagnostic!.kind;
+        const detail=ok?'Typed workflow succeeded; approved manifest unchanged.':
+          concise(before.hash!==after.hash?'Approved manifest changed during verification; inspect workflow evidence.':diagnostic!.detail);
         return await this.finish(i,ref,actionId,{status:ok?'succeeded':'failed',detail,workflowRunId:id,snapshot:after.hash,...(failure?{failure}:{})},v=>{
           // Hủy bằng chứng phụ thuộc khi kiểm thử lại tiêu chí tiền nhiệm.
           const invalid=dependentClosure(v.spec.criteria,criterionId);

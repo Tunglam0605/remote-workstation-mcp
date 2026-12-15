@@ -597,3 +597,15 @@ at that cap. A stale manifest or incomplete file intent fails closed without
 persisting a new lease or revision. Idle leased status validates the protected
 manifest even before the first successful verification. Deadline and uncertainty
 rules still apply; the fallback never resets either budget or invokes a model.
+
+### Typed workflow diagnostic recovery
+
+Classify only failed or blocked step diagnostics and typed result envelopes.
+Inspect error and stderr independently of verbose stdout; use explicit error
+lines from stdout, excluding test labels. Ignore successful steps, command
+arguments and unrelated workflow metadata. Typed timeouts remain environment
+failures; ambiguous results remain unknown and require explicit review.
+Persist a bounded redacted diagnostic summary with the workflow evidence ID,
+not the serialized command envelope. Log recognition is advisory and never
+relaxes permission checks or proves source correctness. Truncated, unfamiliar
+or ambiguous diagnostics may require reading the full workflow evidence.

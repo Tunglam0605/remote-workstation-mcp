@@ -9,16 +9,27 @@ const exec = promisify(execFile);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function activeWorkSessionInterlocks(configHome) {
+  const file=path.join(configHome,'runtime','work-session-interlocks.json');
+  const assertNoWriter=async()=>{
+    try { await fs.lstat(file+'.write-lock'); }
+    catch(error) { if(error.code==='ENOENT')return; throw error; }
+    throw new Error('NODE_BUSY: INTERLOCK_WRITE_BUSY; inspect outstanding journal writer.');
+  };
+  await assertNoWriter();
   let data;
   try {
-    data = JSON.parse((await fs.readFile(path.join(configHome,'runtime','work-session-interlocks.json'),'utf8')).replace(/^\uFEFF/,''));
+    data = JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
   } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
+    if (error.code !== 'ENOENT') throw error;
+    await assertNoWriter();
+    return [];
   }
+  await assertNoWriter();
   if (data?.version !== 1 || !Array.isArray(data.records)) throw new Error('Invalid lifecycle interlock state.');
-  return data.records.filter(record => {
+  // Validate every record before deciding that any record is stale.
+  for (const record of data.records)
     if (!Number.isSafeInteger(record?.pid) || record.pid <= 0) throw new Error('Invalid lifecycle interlock PID.');
+  return data.records.filter(record => {
     try { process.kill(record.pid,0); return true; }
     catch (error) {
       if (error.code === 'ESRCH') return false;

@@ -189,22 +189,32 @@ def active_interlocks() -> tuple[bool, str]:
     if (CONFIG / "ubuntu-watchdog.hold").exists():
         return True, "owner_hold"
     file = CONFIG / "runtime/work-session-interlocks.json"
+    writer_lock = file.with_name(file.name + ".write-lock")
+    if os.path.lexists(writer_lock):
+        return True, "interlock_writer_busy"
     try:
-        d = json.loads(file.read_text(encoding="utf-8"))
+        d = json.loads(file.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
+        if os.path.lexists(writer_lock):
+            return True, "interlock_writer_busy"
         return False, "no_interlock_file"
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return True, "interlock_unreadable"
-    if not isinstance(d, dict) or d.get("version") != 1 or not isinstance(d.get("records"), list):
+    if os.path.lexists(writer_lock):
+        return True, "interlock_writer_busy"
+    if not isinstance(d, dict) or type(d.get("version")) is not int or d.get("version") != 1 or not isinstance(d.get("records"), list):
         return True, "interlock_invalid"
     for record in d["records"]:
         if not isinstance(record, dict):
             return True, "interlock_invalid_record"
         pid = record.get("pid")
-        if not isinstance(pid, int):
+        if type(pid) is not int or not 0 < pid <= 2147483647:
             return True, "interlock_invalid_pid"
-        if pid_alive(pid):
+    try:
+        if any(pid_alive(record["pid"]) for record in d["records"]):
             return True, "active_work_session"
+    except OSError:
+        return True, "interlock_unreadable"
     return False, "no_active_interlocks"
 
 

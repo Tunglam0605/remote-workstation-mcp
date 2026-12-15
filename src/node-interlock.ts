@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resolveResourceOwner, type ResourceOwnerSource } from './security/execution-context.js';
 import { setupConfigDir } from './setup/settings.js';
+import { atomicRenameWithRetry } from './task-attempt-store.js';
 
 export interface NodeInterlockRecord {
   version: 1;
@@ -34,7 +35,10 @@ function defaultPidAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return false;
+    if (code === 'EPERM') return true;
+    throw error;
   }
 }
 
@@ -58,22 +62,22 @@ export class NodeInterlockStore {
   private async load(): Promise<NodeInterlockFileV1> {
     try {
       const parsed = JSON.parse((await fs.readFile(this.file, 'utf8')).replace(/^\uFEFF/, '')) as Partial<NodeInterlockFileV1>;
-      if (parsed.version !== 1 || !Array.isArray(parsed.records)) {
+      if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.records)) {
         throw new Error(`Invalid Work Session interlock store at '${this.file}'.`);
       }
-      const records = parsed.records.filter((record): record is NodeInterlockRecord =>
-        Boolean(record) &&
-        record.version === 1 &&
-        typeof record.id === 'string' &&
-        Number.isSafeInteger(record.pid) &&
-        record.pid > 0 &&
-        typeof record.principalId === 'string' &&
-        typeof record.workSessionId === 'string' &&
-        record.kind === 'workflow' &&
-        typeof record.label === 'string' &&
-        typeof record.acquiredAt === 'string'
-      );
-      return { version: 1, records };
+      const ids = new Set<string>();
+      for (const record of parsed.records) {
+        if (!record || record.version !== 1 || typeof record.id !== 'string' || !record.id ||
+            ids.has(record.id) || !Number.isSafeInteger(record.pid) || record.pid <= 0 ||
+            typeof record.principalId !== 'string' || !record.principalId ||
+            typeof record.workSessionId !== 'string' || !record.workSessionId ||
+            record.kind !== 'workflow' || typeof record.label !== 'string' || !record.label ||
+            typeof record.acquiredAt !== 'string' || !Number.isFinite(Date.parse(record.acquiredAt))) {
+          throw new Error(`Invalid Work Session interlock record at '${this.file}'.`);
+        }
+        ids.add(record.id);
+      }
+      return { version: 1, records: parsed.records };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, records: [] };
       throw error;
@@ -81,20 +85,53 @@ export class NodeInterlockStore {
   }
 
   private async save(state: NodeInterlockFileV1): Promise<void> {
-    await fs.mkdir(path.dirname(this.file), { recursive: true });
-    const temp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
-    await fs.writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-    await fs.rename(temp, this.file);
-    if (process.platform !== 'win32') await fs.chmod(this.file, 0o600);
+    const temp = `${this.file}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temp, `${JSON.stringify(state, null, 2)}\n`, { flag: 'wx', encoding: 'utf8', mode: 0o600 });
+      await atomicRenameWithRetry(temp, this.file);
+    } finally {
+      await fs.rm(temp, { force: true }).catch(() => undefined);
+    }
   }
 
+  private get writerLock(): string { return this.file + '.write-lock'; }
+
+  private async assertNoWriter(): Promise<void> {
+    try { await fs.lstat(this.writerLock); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    throw new Error('INTERLOCK_WRITE_BUSY: inspect outstanding journal writer.');
+  }
+
+  // Serialize only journal mutations, not the engineering workflows themselves.
+  // A crashed writer leaves its directory for explicit owner recovery.
   private async mutate<T>(operation: () => Promise<T>): Promise<T> {
     const previous = this.mutationTail;
     let release!: () => void;
     this.mutationTail = new Promise<void>(resolve => { release = resolve; });
     await previous;
     try {
-      return await operation();
+      await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
+      const until = Date.now() + 2000;
+      for (;;) {
+        try { await fs.mkdir(this.writerLock, { mode: 0o700 }); break; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          if (Date.now() >= until) throw new Error('INTERLOCK_WRITE_BUSY: inspect outstanding journal writer.');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+      const ownerFile = path.join(this.writerLock, 'owner.json');
+      try {
+        await fs.writeFile(ownerFile, JSON.stringify({pid: process.pid, startedAt: new Date().toISOString()})+'\n',
+          {flag: 'wx', mode: 0o600});
+        return await operation();
+      } finally {
+        await fs.rm(ownerFile, { force: true });
+        await fs.rmdir(this.writerLock);
+      }
     } finally {
       release();
     }
@@ -165,7 +202,9 @@ export class NodeInterlockStore {
   }
 
   async listActive(): Promise<NodeInterlockRecord[]> {
+    await this.assertNoWriter();
     const state = await this.load();
+    await this.assertNoWriter();
     return state.records.filter(record => this.pidAlive(record.pid)).map(record => structuredClone(record));
   }
 }

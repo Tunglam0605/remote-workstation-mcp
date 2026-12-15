@@ -633,3 +633,16 @@ alone retains current evidence. The revision costs one checkpoint action and
 records old/new plan digests. The remaining-budget check is a lower bound,
 not a prediction of repair cost. Existing checkpoints are unchanged.
 Only the client decides and requests revisions; no model is invoked.
+
+### Cooperative interlock journal writers
+
+Workflow interlock mutations serialize across cooperating runtimes using the
+adjacent work-session-interlocks.json.write-lock directory. The lock protects
+only the short read/modify/replace transaction, not the build itself.
+Contention is bounded; invalid records or an outstanding writer lock must not
+be interpreted as an idle node. A crash may leave a writer directory behind:
+stop conflicting writers, inspect its owner metadata and journal, and recover
+explicitly. Never steal the lock automatically or delete a live interlock.
+This is cooperative journal integrity, not an OS sandbox or an atomic global
+restart-versus-workflow admission protocol. Older runtimes do not participate;
+mixed-version writers and manual external mutations remain unsupported.

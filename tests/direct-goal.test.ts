@@ -10,7 +10,7 @@ import { classifyDirectFailure } from '../src/direct-goal-failure.js';
 import { requiredScopeForTool } from '../src/security/request-principal.js';
 
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
-async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],fileLifecycle?:DirectSpec['fileLifecycle'],maxActions=8){
+async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],fileLifecycle?:DirectSpec['fileLifecycle'],maxActions=8,extraFiles=0){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'direct-goal-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const repo=path.join(root,'repo'),wt=path.join(root,'wt');
@@ -18,6 +18,9 @@ async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpe
   await fs.writeFile(path.join(wt,'source.c'),'bad');
   await fs.writeFile(path.join(wt,'test.c'),'assertion');
   if(fileLifecycle?.some(f=>f.operation==='delete'))await fs.writeFile(path.join(wt,'obsolete.c'),'committed');
+  const extra=Array.from({length:extraFiles},(_,i)=>'extra-'+i+'.c');
+  for(const file of extra)await fs.writeFile(path.join(wt,file),'assertion');
+  let readHook:()=>Promise<void>=async()=>{};
   const sessionId=randomUUID(), principalId='owner';
   const store=new DirectGoalStore(path.join(root,'state'));
   const records=new Map<string,any>();
@@ -26,7 +29,7 @@ async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpe
   const trees={status:async()=>({workspace:'w',repoPath:'repo',worktreePath:'wt'})};
   const paths={resolveExisting:async(_w:string,p:string)=>fs.realpath(path.resolve(root,p))};
   const files={
-    read:async(_w:string,p:string)=>{const content=await fs.readFile(path.resolve(root,p),'utf8');return {content,sha256:sha(content),bytes:content.length};},
+    read:async(_w:string,p:string)=>{await readHook();const content=await fs.readFile(path.resolve(root,p),'utf8');return {content,sha256:sha(content),bytes:content.length};},
     write:async(_w:string,p:string,content:string,overwrite:boolean)=>{
       assert.equal(overwrite,false);await fs.writeFile(path.resolve(root,p),content,{flag:'wx'});
       return {bytes:Buffer.byteLength(content),sha256:sha(content)};
@@ -52,9 +55,9 @@ async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpe
   const runs={get:async(id:string)=>{const r=records.get(id);if(!r)throw new Error('missing');return r;}};
   const git={rollbackBlob:async()=>({commit:'a'.repeat(40),sha256:sha('committed')})};
   const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs,git);
-  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria,maxActions,maxMinutes:5,leaseRequired,fileLifecycle});
+  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c',...extra],criteria,maxActions,maxMinutes:5,leaseRequired,fileLifecycle});
   const start=await goal.start(sessionId,spec);
-  return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;},setWorkflowHook:(hook:()=>Promise<void>)=>{workflowHook=hook;}};
+  return {setReadHook:(hook:()=>Promise<void>)=>{readHook=hook;},goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;},setWorkflowHook:(hook:()=>Promise<void>)=>{workflowHook=hook;}};
 }
 
 test('direct loop records real action boundaries, source failure, exact edit and evidence-gated completion',async t=>{
@@ -506,4 +509,21 @@ test('dynamic plan preserves valid reorder evidence and refuses insufficient bud
   assert.deepEqual(s.evidence.map(e=>e.criterionId),['a']);
   s=await f.goal.verify({...f.ref,turnId,expectedRevision:s.revision},'b');
   assert.equal((await f.goal.complete({...f.ref,turnId,expectedRevision:s.revision})).state,'completed');
+});
+
+test('manifest hashing batches bounded concurrent reads without changing snapshot digest or freshness',async t=>{
+  const f=await fixture(t,true,undefined,undefined,8,10);
+  const turnId=randomUUID();
+  let active=0,peak=0,reads=0;
+  f.setReadHook(async()=>{active++;peak=Math.max(peak,active);reads++;try{await new Promise(r=>setTimeout(r,8));}finally{active--;}});
+  let s=await f.goal.resume({...f.ref,turnId,expectedRevision:0});
+  assert.equal(reads,12);assert.equal(peak,4);assert.equal(active,0);
+  s=await f.goal.edit({...f.ref,turnId,expectedRevision:s.revision},'source.c','bad','good',sha('bad'));
+  s=await f.goal.verify({...f.ref,turnId,expectedRevision:s.revision},'build');
+  const items=Object.fromEntries([...s.spec.editableFiles,...s.spec.protectedFiles].sort().map(file=>[file,sha(file==='source.c'?'good':'assertion')]));
+  assert.equal(s.evidence[0]?.snapshot,sha(JSON.stringify(items)));
+  await fs.writeFile(path.join(f.wt,'extra-9.c'),'changed');
+  const view=await f.goal.status(f.ref.sessionId,turnId);
+  assert.equal(view.evidenceFreshness,'unavailable');assert.equal(view.continuation?.scheduledHandoff.decision,'review');
+  assert.equal(active,0);
 });

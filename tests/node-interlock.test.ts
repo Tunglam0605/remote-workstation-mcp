@@ -69,3 +69,40 @@ test('node interlock release is restricted to the acquiring runtime and Work Ses
   await runWithWorkSession(session, () => owner.release(record.id));
   assert.deepEqual(await owner.listActive(), []);
 });
+
+test('independent runtime stores preserve every concurrent workflow interlock and release', async t => {
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'rwmcp-interlock-concurrent-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'interlocks.json');
+  const stores=Array.from({length:8},(_,i)=>new NodeInterlockStore('openai-tunnel',{file,pid:100+i,pidAlive:()=>true}));
+  const session='11111111-1111-4111-8111-111111111111';
+  const records=await Promise.all(stores.map((store,i)=>runWithWorkSession(session,()=>store.acquireWorkflow('workflow:'+i))));
+  const actual=await stores[0]!.listActive();
+  assert.deepEqual(actual.map(r=>r.id).sort(),records.map(r=>r.id).sort());
+  await Promise.all(stores.map((store,i)=>runWithWorkSession(session,()=>store.release(records[i]!.id))));
+  assert.deepEqual(await stores[0]!.listActive(),[]);
+});
+
+test('interlock corruption is never filtered away or overwritten',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'rwmcp-interlock-invalid-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'interlocks.json');
+  const store=new NodeInterlockStore('openai-tunnel',{file,pid:100,pidAlive:()=>true});
+  const invalid=JSON.stringify({version:1,records:[{version:1,pid:'bad',label:'critical workflow'}]});
+  await fs.writeFile(file,invalid);
+  await assert.rejects(store.listActive(),/Invalid Work Session interlock/);
+  await assert.rejects(store.reconcileStale(),/Invalid Work Session interlock/);
+  assert.equal(await fs.readFile(file,'utf8'),invalid);
+});
+
+test('an outstanding interlock writer lock prevents an idle observation',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'rwmcp-interlock-writer-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const file=path.join(root,'interlocks.json');
+  const store=new NodeInterlockStore('openai-tunnel',{file,pid:100,pidAlive:()=>true});
+  const lock=file+'.write-lock';
+  await fs.mkdir(lock);
+  await assert.rejects(store.listActive(),/INTERLOCK_WRITE_BUSY/);
+  await fs.rmdir(lock);
+  assert.deepEqual(await store.listActive(),[]);
+});

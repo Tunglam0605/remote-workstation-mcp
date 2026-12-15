@@ -386,3 +386,35 @@ test('hybrid fallback validates protected manifest even before first evidence',a
   assert.equal(s.continuation?.scheduledHandoff.resumeArgs,null);
   assert.equal(s.run?.revision,0);
 });
+
+test('direct diagnostics ignore successful steps and passing test titles',()=>{
+  const output=[
+    {id:'first',status:'succeeded',result:{stderr:'permission denied'}},
+    {id:'node.test',status:'failed',error:'Node script exited with code 1.',result:{
+      stdout:'✔ permission denied is rejected\n✔ interlock prevents concurrent writes\n✖ clamp upper bound\nAssertionError [ERR_ASSERTION]: 0 !== 100',
+      stderr:'',timedOut:false}}
+  ];
+  assert.equal(classifyDirectFailure(output),'source');
+});
+
+test('direct diagnostics prioritize typed timeout and actual stderr over large stdout',()=>{
+  const output=[{id:'build',status:'failed',result:{result:{stdout:'x'.repeat(300000),stderr:'permission denied',timedOut:false}}}];
+  assert.equal(classifyDirectFailure(output),'policy');
+  const timeout=[{id:'build',status:'failed',result:{result:{stdout:'x'.repeat(300000),stderr:'AssertionError: late output',timedOut:true}}}];
+  assert.equal(classifyDirectFailure(timeout),'environment');
+});
+
+test('direct diagnostics do not treat paths, command arguments or passing titles as errors',()=>{
+  assert.equal(classifyDirectFailure([{status:'failed',error:'exit code 1',result:{cwd:'/project/interlock',args:['permission denied'],stdout:'✔ static assertion failed is detected\n✔ policy denied on invalid lease'}}]),'unknown');
+});
+
+test('direct verification persists bounded actual diagnostic instead of verbose command envelope',async t=>{
+  const f=await fixture(t);
+  f.setFailure({status:'failed',error:'Build exited with code 1.',result:{stdout:'normal build output\n'.repeat(20000),stderr:'src/app.c:17: error: undeclared variable\npassword=example-only-secret',timedOut:false}});
+  const s=await f.goal.verify(f.ref,'build');
+  const a=s.actions.at(-1)!;
+  assert.equal(a.failure,'source');
+  assert.match(a.detail??'',/src\/app\.c:17: error: undeclared variable/);
+  assert.doesNotMatch(a.detail??'',/example-only-secret|normal build output/);
+  assert.ok((a.detail??'').length<=2048);
+});

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DirectGoalStore, directSpec, type DirectState, type DirectSpec, type DirectAction } from './direct-goal-store.js';
 import { classifyDirectFailure } from './direct-goal-failure.js';
+import { describeDirectContinuation } from './direct-goal-continuation.js';
 import { assertToolScope } from './security/request-principal.js';
 import type { WorkSessionStore } from './work-session.js';
 import type { WorktreeManager } from './worktree-manager.js';
@@ -12,7 +13,7 @@ import type { EngineeringWorkflowExecutionService } from './engineering-workflow
 import type { WorkflowRunStore } from './workflow-run-store.js';
 
 type Identity = { principalId:string; sessionId:string; workspace:string; worktreePath:string };
-type GoalRef = { sessionId:string; runId:string };
+type GoalRef = { sessionId:string; runId:string; expectedRevision?:number };
 const digest=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const now=()=>new Date().toISOString();
 const concise=(v:unknown)=>String(v).replace(/(?:bearer\s+|(?:token|password|api[_-]?key|secret)\s*[:=]\s*)[^\s,;]+/gi,'[redacted]').slice(0,2048);
@@ -42,6 +43,10 @@ export class DirectGoalController {
     if(!s||s.runId!==runId) throw new Error('DIRECT_GOAL_RUN_MISMATCH');
     if(s.workspace!==i.workspace||s.worktreePath!==i.worktreePath) throw new Error('DIRECT_GOAL_WORKTREE_CHANGED');
     return s;
+  }
+  private assertRevision(s:DirectState,ref:GoalRef){
+    if(ref.expectedRevision!==undefined&&ref.expectedRevision!==s.revision)
+      throw new Error('DIRECT_GOAL_STALE_REVISION: read status before another action.');
   }
   private key(i:Identity){return JSON.stringify([i.principalId,i.sessionId]);}
   private async exclusive<T>(i:Identity,fn:()=>Promise<T>):Promise<T>{
@@ -79,7 +84,8 @@ export class DirectGoalController {
     const session=await this.sessions.inspect(sessionId,true);
     const s=await this.store.get(session.principalId,sessionId);
     if(!s)return {run:null,executionMode:'chatgpt-direct',note:'No direct goal in this session.'};
-    return {run:s,executionMode:'chatgpt-direct',
+    const inFlight=this.active.has(JSON.stringify([session.principalId,sessionId]));
+    return {run:s,executionMode:'chatgpt-direct',continuation:describeDirectContinuation(s,inFlight),
       interrupted:s.actions.some(a=>a.status==='pending')&&!this.active.has(JSON.stringify([session.principalId,sessionId])),
       deadlineReached:Date.now()>=Date.parse(s.deadlineAt),remainingActions:s.spec.maxActions-s.actions.length,
       note:'ChatGPT is the sole planner. No autonomous model invocation; continue in this turn or explicitly resume in a later turn.'};
@@ -92,7 +98,7 @@ export class DirectGoalController {
   private async reserve(i:Identity,ref:GoalRef,kind:DirectAction['kind'],target:string,validate:(s:DirectState)=>void){
     const actionId=randomUUID();
     const s=await this.store.update(i.principalId,i.sessionId,old=>{
-      const v=this.check(old,i,ref.runId); this.usable(v);validate(v);
+      const v=this.check(old,i,ref.runId); this.assertRevision(v,ref);this.usable(v);validate(v);
       v.actions.push({id:actionId,kind,target,startedAt:now(),status:'pending'});v.revision++;
       return v;
     });
@@ -174,7 +180,7 @@ export class DirectGoalController {
   async checkpoint(ref:GoalRef,nextAction:string){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
-      const s=this.check(old,i,ref.runId);this.usable(s);
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.usable(s);
       s.actions.push({id:randomUUID(),kind:'checkpoint',target:'context',status:'succeeded',startedAt:now(),endedAt:now()});
       s.nextAction=nextAction;s.revision++;return s;
     }));
@@ -182,13 +188,13 @@ export class DirectGoalController {
   async pause(ref:GoalRef){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
-      const s=this.check(old,i,ref.runId);this.usable(s);s.state='paused';s.revision++;return s;
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.usable(s);s.state='paused';s.revision++;return s;
     }));
   }
   async resume(ref:GoalRef,acknowledgeUncertain=false){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
-      const s=this.check(old,i,ref.runId);
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);
       if(s.state==='completed'||s.state==='budget-exhausted')throw new Error('DIRECT_GOAL_TERMINAL');
       if(Date.now()>=Date.parse(s.deadlineAt)||s.actions.length>=s.spec.maxActions)throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
       if(s.actions.some(a=>a.status==='pending'||a.status==='uncertain')&&!acknowledgeUncertain)throw new Error('DIRECT_GOAL_ACKNOWLEDGEMENT_REQUIRED');
@@ -201,7 +207,7 @@ export class DirectGoalController {
   async complete(ref:GoalRef){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
-      const s=this.check(old,i,ref.runId);
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);
       if(s.state!=='active'||s.actions.some(a=>a.status==='pending'))throw new Error('DIRECT_GOAL_NOT_ACTIVE');
       if(Date.now()>=Date.parse(s.deadlineAt))throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
       const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);

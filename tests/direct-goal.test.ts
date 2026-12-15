@@ -138,3 +138,36 @@ test('reject portable path aliases, control characters and prototype keys',()=>{
   for(const file of ['aux.txt','dir/CON','dir/LPT1.h','dir/<x>','dir/constructor','dir/abc\n.c','dir/e\u0301.c'])
     assert.equal(directSpec.safeParse({...base,editableFiles:[file]}).success,false,file);
 });
+
+test('continuation closes the client feedback loop and rejects a stale revision',async t=>{
+  const f=await fixture(t);
+  const initial=await f.goal.status(f.ref.sessionId);
+  assert.equal(initial.continuation?.disposition,'verify');
+  assert.equal(initial.continuation?.trigger.serverStartsModelTurn,false);
+  assert.equal(initial.continuation?.args?.expectedRevision,0);
+  const failed=await f.goal.verify({...f.ref,expectedRevision:0},'build');
+  const repair=await f.goal.status(f.ref.sessionId);
+  assert.equal(repair.continuation?.disposition,'repair');
+  assert.equal(repair.continuation?.nextTool,null);
+  await assert.rejects(f.goal.edit({...f.ref,expectedRevision:0},'source.c','bad','good',sha('bad')),/STALE_REVISION/);
+  assert.equal(await fs.readFile(path.join(f.wt,'source.c'),'utf8'),'bad');
+  const edit=await f.goal.edit({...f.ref,expectedRevision:failed.revision},'source.c','bad','good',sha('bad'));
+  const passed=await f.goal.verify({...f.ref,expectedRevision:edit.revision},'build');
+  assert.equal((await f.goal.status(f.ref.sessionId)).continuation?.disposition,'complete');
+  await assert.rejects(f.goal.complete({...f.ref,expectedRevision:edit.revision}),/STALE_REVISION/);
+  await f.goal.complete({...f.ref,expectedRevision:passed.revision});
+  assert.equal((await f.make().status(f.ref.sessionId)).continuation?.disposition,'stop');
+});
+test('continuation does not replay paused, blocked, pending or exhausted goals',async t=>{
+  const f=await fixture(t);
+  const {describeDirectContinuation}=await import('../src/direct-goal-continuation.js');
+  for(const state of ['paused','blocked','interrupted'] as const){
+    const decision=describeDirectContinuation({...f.start,state});
+    assert.equal(decision.disposition,'hold');assert.equal(decision.nextTool,null);
+  }
+  assert.equal(describeDirectContinuation(f.start,true).disposition,'hold');
+  assert.equal(describeDirectContinuation(f.start,false,Date.parse(f.start.deadlineAt)).reason,'deadline-reached');
+  const pending={...f.start,actions:[{id:randomUUID(),kind:'edit' as const,target:'source.c',startedAt:new Date().toISOString(),status:'pending' as const}]};
+  assert.equal(describeDirectContinuation(pending).reason,'reconcile-pending-action');
+  assert.equal(describeDirectContinuation({...f.start,spec:{...f.start.spec,maxActions:1},actions:[{...pending.actions[0]!,status:'succeeded'}]}).reason,'action-budget-exhausted');
+});

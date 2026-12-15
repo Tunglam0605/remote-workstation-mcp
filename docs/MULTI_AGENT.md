@@ -497,3 +497,19 @@ two durable criteria. Default compiler smoke uses CMake/Ninja on Windows
 and GNU Make/GCC on Linux. Neither dispatches an AI worker. CI has dedicated
 Windows/Ubuntu matrix coverage. A successful smoke is not a live deployment
 or proof of independent model-turn continuation.
+
+### Direct Goal continuation protocol (2026-12-15)
+
+Every Direct Goal mutation and status returns a structured continuation envelope.
+Dispositions: verify, repair, complete, hold, stop. Only verify and complete
+provide a deterministic next tool and arguments. Repair requires ChatGPT to
+inspect diagnostics and supply a scoped patch. The optional expectedRevision
+precondition rejects stale client actions before consuming budget or mutating
+source. Existing clients may omit it for backwards compatibility. A later
+scheduled/client turn must read current status and pass the observed revision.
+Pending or interrupted operations are not replayed; pause, blocker, deadline,
+budget and completed states never trigger a new goal. Completion still performs
+fresh evidence/manifest validation. The server does not dispatch an AI model,
+schedule browser activity, or promise another ChatGPT turn. Official client-side
+scheduling or a supported trigger is a separate integration boundary; a scheduled
+turn must honor owner authorization, connector availability and all goal budgets.

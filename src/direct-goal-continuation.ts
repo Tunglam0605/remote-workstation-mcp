@@ -1,0 +1,48 @@
+import type { DirectState } from './direct-goal-store.js';
+
+export type ContinuationDisposition =
+  'verify' | 'repair' | 'complete' | 'hold' | 'stop';
+
+export function describeDirectContinuation(state: DirectState, inFlight = false, nowMs = Date.now()) {
+  const remainingActions = state.spec.maxActions - state.actions.length;
+  const pending = state.actions.some(action => action.status === 'pending');
+  const missingCriteria = state.spec.criteria.filter(c =>
+    !state.evidence.some(e => e.criterionId === c.id)).map(c => c.id);
+  const last = [...state.actions].reverse().find(a => a.kind !== 'checkpoint');
+  const ref = { sessionId: state.sessionId, runId: state.runId, expectedRevision: state.revision };
+  let disposition: ContinuationDisposition;
+  let reason: string;
+  let nextTool: string | null = null;
+  let args: Record<string, unknown> | null = null;
+
+  // Không lập lịch ngầm, không tự replay, không gia hạn ngân sách.
+  if (state.state === 'completed' || state.state === 'budget-exhausted') {
+    disposition = 'stop'; reason = state.state;
+  } else if (nowMs >= Date.parse(state.deadlineAt)) {
+    disposition = 'stop'; reason = 'deadline-reached';
+  } else if (pending || inFlight || state.state !== 'active') {
+    disposition = 'hold';
+    reason = pending ? (inFlight ? 'action-in-flight' : 'reconcile-pending-action') : inFlight ? 'action-in-flight' : state.state;
+  } else if (!missingCriteria.length) {
+    // Complete performs a fresh manifest/evidence check; not a success claim.
+    disposition = 'complete'; reason = 'all-recorded-criteria-have-evidence';
+    nextTool = 'work_direct_goal_complete'; args = ref;
+  } else if (remainingActions <= 0) {
+    disposition = 'stop'; reason = 'action-budget-exhausted';
+  } else if (last?.kind === 'verify' && last.status === 'failed' && last.failure === 'source') {
+    disposition = 'repair'; reason = 'source-diagnostic-needs-chatgpt-review';
+  } else {
+    disposition = 'verify'; reason = 'unverified-criterion';
+    nextTool = 'work_direct_goal_verify'; args = { ...ref, criterionId: missingCriteria[0] };
+  }
+  const actionable = disposition === 'verify' || disposition === 'repair' || disposition === 'complete';
+  return {
+    version: 1 as const, disposition, reason, actionable, remainingActions,
+    deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria,
+    nextTool, args,
+    trigger: { kind: 'client-controlled' as const, serverStartsModelTurn: false, automaticDispatch: false },
+    instruction: actionable
+      ? 'Continue in the current ChatGPT turn if permitted. Re-read status before any later turn; use the observed revision. A repair requires ChatGPT to inspect and supply an approved patch. Never reset budgets.'
+      : 'Do not automatically replay, resume, or start a replacement goal. Report the hold/stop reason and preserve the checkpoint.'
+  };
+}

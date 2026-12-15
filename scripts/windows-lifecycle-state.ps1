@@ -44,29 +44,90 @@ function New-RwmcpDefaultLifecycleState {
   }
 }
 
+# A corrupt journal is not proof that lifecycle is idle.
+function Assert-RwmcpLifecycleState($State) {
+  $required = @('version','epoch','state','kind','ownerPid','ownerStartedAt','leaseUntil','startedAt','updatedAt','message')
+  if ($null -eq $State -or $State -isnot [pscustomobject]) {
+    throw 'RWMCP_LIFECYCLE_STATE_INVALID: expected an object.'
+  }
+  foreach ($name in $required) {
+    if ($State.PSObject.Properties.Name -cnotcontains $name) {
+      throw "RWMCP_LIFECYCLE_STATE_INVALID: missing $name."
+    }
+  }
+  if (($State.version -isnot [int] -and $State.version -isnot [long]) -or $State.version -ne 1 -or
+      ($State.epoch -isnot [int] -and $State.epoch -isnot [long]) -or $State.epoch -lt 0 -or
+      $State.state -cnotin @('IDLE','RUNNING','SUCCEEDED','FAILED','CANCELLED') -or
+      $State.kind -cnotin @('none','boot','start','restart','update','rollback','recovery') -or
+      $State.message -isnot [string]) {
+    throw 'RWMCP_LIFECYCLE_STATE_INVALID: invalid version, epoch, state, kind or message.'
+  }
+  if ($State.state -ceq 'IDLE') {
+    if ($State.epoch -ne 0 -or $State.kind -cne 'none' -or $null -ne $State.startedAt) {
+      throw 'RWMCP_LIFECYCLE_STATE_INVALID: inconsistent idle state.'
+    }
+  } elseif ($State.epoch -lt 1 -or $State.kind -ceq 'none') {
+    throw 'RWMCP_LIFECYCLE_STATE_INVALID: missing transaction identity.'
+  }
+  $dates = @('updatedAt')
+  if ($State.state -cne 'IDLE') { $dates += 'startedAt' }
+  if ($State.state -ceq 'RUNNING') {
+    if (($State.ownerPid -isnot [int] -and $State.ownerPid -isnot [long]) -or
+        $State.ownerPid -lt 1 -or $State.ownerPid -gt [int]::MaxValue) {
+      throw 'RWMCP_LIFECYCLE_STATE_INVALID: invalid owner PID.'
+    }
+    $dates += @('ownerStartedAt','leaseUntil')
+  } elseif ($null -ne $State.ownerPid -or $null -ne $State.ownerStartedAt -or $null -ne $State.leaseUntil) {
+    throw 'RWMCP_LIFECYCLE_STATE_INVALID: unexpected owner outside a running transaction.'
+  }
+  foreach ($name in $dates) {
+    $value = $State.$name
+    try {
+      if ($value -isnot [string] -and $value -isnot [datetime] -and $value -isnot [DateTimeOffset]) {
+        throw 'invalid timestamp type'
+      }
+      if ([string]::IsNullOrWhiteSpace([string]$value)) { throw 'empty timestamp' }
+      [void][DateTimeOffset]::Parse([string]$value)
+    } catch {
+      throw "RWMCP_LIFECYCLE_STATE_INVALID: invalid $name timestamp."
+    }
+  }
+}
+
 function Get-RwmcpLifecycleState {
   $path = Get-RwmcpLifecycleStatePath
-  if (-not (Test-Path -LiteralPath $path)) { return New-RwmcpDefaultLifecycleState }
   try {
-    $state = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
-    foreach ($name in @('version','epoch','state','kind','ownerPid','ownerStartedAt','leaseUntil','startedAt','updatedAt','message')) {
-      if (-not ($state.PSObject.Properties.Name -contains $name)) { return New-RwmcpDefaultLifecycleState }
-    }
+    if (-not (Test-Path -LiteralPath $path -ErrorAction Stop)) { return New-RwmcpDefaultLifecycleState }
+    $state = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    Assert-RwmcpLifecycleState $state
     return $state
   } catch {
-    return New-RwmcpDefaultLifecycleState
+    # Keep the original bytes for owner-directed recovery; never reset the epoch.
+    throw "RWMCP_LIFECYCLE_STATE_INVALID: unable to read or validate lifecycle journal at $path."
   }
 }
 
 function Write-RwmcpLifecycleState($State) {
+  Assert-RwmcpLifecycleState $State
   $path = Get-RwmcpLifecycleStatePath
   $dir = Split-Path -Parent $path
-  New-Item -ItemType Directory -Force -Path $dir | Out-Null
-  $tmp = "$path.tmp.$PID"
-  $json = $State | ConvertTo-Json -Depth 6
-  [IO.File]::WriteAllText($tmp, $json + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
-  Move-Item -LiteralPath $tmp -Destination $path -Force
-  return Get-RwmcpLifecycleState
+  New-Item -ItemType Directory -Force -Path $dir -ErrorAction Stop | Out-Null
+  $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+  $backup = "$tmp.bak"
+  $json = $State | ConvertTo-Json -Depth 6 -ErrorAction Stop
+  try {
+    [IO.File]::WriteAllText($tmp, $json + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $path -ErrorAction Stop) {
+      # Use a unique backup; retain it if replacement throws.
+      [IO.File]::Replace($tmp, $path, $backup, $true)
+      Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    } else {
+      [IO.File]::Move($tmp, $path)
+    }
+    return Get-RwmcpLifecycleState
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
 }
 
 function Test-RwmcpLifecycleOwnerAlive($State) {

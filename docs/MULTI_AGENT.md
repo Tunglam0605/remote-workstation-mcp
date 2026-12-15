@@ -609,3 +609,13 @@ Persist a bounded redacted diagnostic summary with the workflow evidence ID,
 not the serialized command envelope. Log recognition is advisory and never
 relaxes permission checks or proves source correctness. Truncated, unfamiliar
 or ambiguous diagnostics may require reading the full workflow evidence.
+
+### Owner-local multi-goal monitoring
+
+The existing read-only Goal Control Center groups up to 100 readable recorded
+goals by scheduled handoff decision. It displays action budget, deadline,
+lease expiry and observation time, with a local handoff filter. These counts
+cover displayed records only; corrupt records and truncation are reported.
+The monitor never exposes resume arguments or lease-holder IDs and never
+dispatches, resumes or edits a goal. Recorded readiness does not establish
+live manifest freshness or in-flight work: re-read MCP status before acting.

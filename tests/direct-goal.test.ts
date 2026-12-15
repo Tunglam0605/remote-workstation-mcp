@@ -418,3 +418,33 @@ test('direct verification persists bounded actual diagnostic instead of verbose 
   assert.doesNotMatch(a.detail??'',/example-only-secret|normal build output/);
   assert.ok((a.detail??'').length<=2048);
 });
+
+test('owner monitor reports bounded recorded handoff summaries without dispatch arguments',async t=>{
+  const {directGoalOwnerSummary}=await import('../src/direct-goal-owner-summary.js');
+  const f=await fixture(t,true);
+  const root=path.join(path.dirname(f.wt),'state');
+  const before=await f.store.get('owner',f.ref.sessionId);
+  let view=await directGoalOwnerSummary(root);
+  assert.equal(view.goals[0]?.handoffDecision,'resume');
+  assert.equal(view.goals[0]?.remainingActions,8);
+  assert.equal(view.counts.resume,1);
+  assert.equal(view.goals[0]?.leaseActive,false);
+  assert.equal(view.goals[0]?.evidenceFreshness,'not-checked');
+  assert.equal('resumeArgs' in view.goals[0]!,false);
+  assert.deepEqual(await f.store.get('owner',f.ref.sessionId),before);
+  const turnId=randomUUID();
+  await f.goal.resume({...f.ref,expectedRevision:0,turnId});
+  view=await directGoalOwnerSummary(root);
+  assert.equal(view.goals[0]?.handoffDecision,'wait');
+  assert.equal(view.goals[0]?.leaseActive,true);
+  assert.equal(view.counts.wait,1);
+  assert.ok(!JSON.stringify(view).includes(turnId));
+  await f.store.update('owner',f.ref.sessionId,old=>({...old!,revision:old!.revision+1,state:'paused'}));
+  view=await directGoalOwnerSummary(root);
+  assert.equal(view.counts.review,1);
+  assert.equal(view.goals[0]?.handoffReason,'paused');
+  await f.store.update('owner',f.ref.sessionId,old=>({...old!,revision:old!.revision+1,state:'active',deadlineAt:old!.startedAt}));
+  view=await directGoalOwnerSummary(root);
+  assert.equal(view.counts.stop,1);
+  assert.equal(view.goals[0]?.handoffReason,'deadline-reached');
+});

@@ -87,13 +87,31 @@ if(process.argv[2]==='--child'){
       RWMCP_CLIENT_ID:'direct-wire-test',RWMCP_CLIENT_TYPE:'mcp-client',DIRECT_SMOKE_ROOT:root,
       PATH:process.env.DIRECT_TEST_NO_TOOL_PATH==='1'&&windows? (process.env.PATH??'').split(path.delimiter).filter(d=>!toolDirs.some(p=>path.resolve(p).toLowerCase()===path.resolve(d).toLowerCase())).join(path.delimiter):[...toolDirs,process.env.PATH].join(path.delimiter)
     };
-    proc=spawn(process.execPath,[script,'--child',runtime],{cwd:root,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
-    proc.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-6000)});
-    proc.on('exit',code=>{for(const p of pending.values())p.reject(new Error('Child exited '+code+' '+stderr));});
-    readline.createInterface({input:proc.stdout}).on('line',line=>{
-      let msg;try{msg=JSON.parse(line)}catch{return}const item=pending.get(msg.id);
-      if(item){pending.delete(msg.id);msg.error?item.reject(new Error(JSON.stringify(msg.error))):item.resolve(msg.result)}
-    });
+    const startServer=()=>{
+      assert.equal(pending.size,0);
+      stderr='';
+      const child=spawn(process.execPath,[script,'--child',runtime],{cwd:root,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
+      proc=child;
+      child.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-6000)});
+      child.on('exit',code=>{
+        for(const item of pending.values())item.reject(new Error('Child exited '+code+' '+stderr));
+        pending.clear();
+      });
+      readline.createInterface({input:child.stdout}).on('line',line=>{
+        let msg;try{msg=JSON.parse(line)}catch{return}const item=pending.get(msg.id);
+        if(item){pending.delete(msg.id);msg.error?item.reject(new Error(JSON.stringify(msg.error))):item.resolve(msg.result)}
+      });
+    };
+    const restartServer=async()=>{
+      assert.equal(pending.size,0,'No action may be in flight at a planned restart');
+      const child=proc;
+      const closed=new Promise(resolve=>child.once('close',()=>resolve(true)));
+      child.stdin.end();child.kill();
+      assert.equal(await Promise.race([closed,sleep(5000).then(()=>false)]),true,'Fixture server did not exit');
+      proc=undefined;
+      startServer();
+    };
+    startServer();
     const rpc=(method,params)=>new Promise((resolve,reject)=>{
       const id=++seq,timer=setTimeout(()=>{pending.delete(id);reject(new Error('RPC timeout '+method+' '+stderr));},30000);
       pending.set(id,{resolve:v=>{clearTimeout(timer);resolve(v)},reject:e=>{clearTimeout(timer);reject(e)}});
@@ -104,8 +122,12 @@ if(process.argv[2]==='--child'){
       if(v.isError)throw new Error(name+': '+JSON.stringify(v.content));
       return v.structuredContent??JSON.parse(v.content[0].text);
     };
-    const init=await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'direct-goal-wire-smoke',version:'1.0.0'}});
-    proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
+    const initialize=async()=>{
+      const result=await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'direct-goal-wire-smoke',version:'1.0.0'}});
+      proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})+'\n');
+      return result;
+    };
+    const init=await initialize();
     const names=new Set();let cursor;
     do{const page=await rpc('tools/list',cursor?{cursor}:{});for(const t of page.tools)names.add(t.name);cursor=page.nextCursor;}while(cursor);
     for(const n of ['start','status','edit','verify','checkpoint','pause','resume','complete'])assert.ok(names.has('work_direct_goal_'+n),n);
@@ -135,7 +157,19 @@ if(process.argv[2]==='--child'){
     const checkpoint=await tool('work_direct_goal_checkpoint',{...ref,expectedRevision:failed.revision,nextAction:'Repair upper-bound branch only'});
     const paused=await tool('work_direct_goal_pause',{...ref,expectedRevision:checkpoint.revision});
     assert.equal(paused.continuation.disposition,'hold');
-    if(leased)ref.turnId=turnB;
+    if(leased){
+      // Handoff crosses an actual disposable server process boundary.
+      await restartServer();
+      await initialize();
+      const persisted=await tool('work_direct_goal_status',{sessionId:session.id,turnId:turnB});
+      assert.equal(persisted.run.runId,start.runId);
+      assert.equal(persisted.run.revision,paused.revision);
+      assert.equal(persisted.run.deadlineAt,start.deadlineAt);
+      assert.equal(persisted.run.actions.length,2);
+      assert.equal(persisted.run.state,'paused');
+      assert.equal(persisted.continuation.disposition,'hold');
+      ref.turnId=turnB;
+    }
     const resumed=await tool('work_direct_goal_resume',{...ref,expectedRevision:paused.revision});
     if(leased){
       assert.equal(resumed.turnLease.holder,turnB);
@@ -165,7 +199,7 @@ if(process.argv[2]==='--child'){
     assert.equal(await fs.readFile(path.join(wtAbs,editableFile),'utf8'),good);
     assert.equal(await fs.readFile(path.join(repo,editableFile),'utf8'),bad);
     assert.equal((provider==='node'?exec(process.execPath,[path.join(wtAbs,testFile)],wtAbs):exec(path.join(wtAbs,'build',binary),[],wtAbs)).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,restartHandoffVerified:leased,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

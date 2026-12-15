@@ -10,7 +10,7 @@ import { classifyDirectFailure } from '../src/direct-goal-failure.js';
 import { requiredScopeForTool } from '../src/security/request-principal.js';
 
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
-async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],fileLifecycle?:DirectSpec['fileLifecycle']){
+async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],fileLifecycle?:DirectSpec['fileLifecycle'],maxActions=8){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'direct-goal-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const repo=path.join(root,'repo'),wt=path.join(root,'wt');
@@ -52,7 +52,7 @@ async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpe
   const runs={get:async(id:string)=>{const r=records.get(id);if(!r)throw new Error('missing');return r;}};
   const git={rollbackBlob:async()=>({commit:'a'.repeat(40),sha256:sha('committed')})};
   const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs,git);
-  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria,maxActions:8,maxMinutes:5,leaseRequired,fileLifecycle});
+  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria,maxActions,maxMinutes:5,leaseRequired,fileLifecycle});
   const start=await goal.start(sessionId,spec);
   return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;},setWorkflowHook:(hook:()=>Promise<void>)=>{workflowHook=hook;}};
 }
@@ -333,4 +333,56 @@ test('file lifecycle rejects aliases and conflicting approved paths',()=>{
   assert.equal(directSpec.safeParse({...base,fileLifecycle:[{file:'new.c',operation:'create'}]}).success,true);
   assert.equal(directSpec.safeParse({...base,fileLifecycle:[{file:'test.c',operation:'delete'}]}).success,false);
   assert.equal(directSpec.safeParse({...base,fileLifecycle:[{file:'new.c',operation:'create'},{file:'new.c/child',operation:'create'}]}).success,false);
+});
+test('hybrid fallback can complete at exact action cap after checkpoint releases lease',async t=>{
+  const f=await fixture(t,true,undefined,undefined,3),a=randomUUID(),b=randomUUID();
+  let s=await f.goal.resume({...f.ref,turnId:a,expectedRevision:0});
+  s=await f.goal.edit({...f.ref,turnId:a,expectedRevision:s.revision},'source.c','bad','good',sha('bad'));
+  s=await f.goal.verify({...f.ref,turnId:a,expectedRevision:s.revision},'build');
+  s=await f.goal.checkpoint({...f.ref,turnId:a,expectedRevision:s.revision},'Complete on next turn',true);
+  assert.equal(s.actions.length,3);
+  const read=await f.make().status(f.ref.sessionId);
+  assert.equal(read.continuation?.scheduledHandoff.decision,'resume');
+  assert.equal(read.remainingActions,0);
+  const next=await f.make().resume({...f.ref,turnId:b,expectedRevision:s.revision});
+  const done=await f.make().complete({...f.ref,turnId:b,expectedRevision:next.revision});
+  assert.equal(done.state,'completed');assert.equal(done.actions.length,3);assert.equal(done.deadlineAt,f.start.deadlineAt);
+});
+
+test('hybrid fallback refuses exhausted resume if current evidence is stale',async t=>{
+  const f=await fixture(t,true,undefined,undefined,3),a=randomUUID(),b=randomUUID();
+  let s=await f.goal.resume({...f.ref,turnId:a,expectedRevision:0});
+  s=await f.goal.edit({...f.ref,turnId:a,expectedRevision:s.revision},'source.c','bad','good',sha('bad'));
+  s=await f.goal.verify({...f.ref,turnId:a,expectedRevision:s.revision},'build');
+  s=await f.goal.checkpoint({...f.ref,turnId:a,expectedRevision:s.revision},'Complete on next turn',true);
+  await fs.writeFile(path.join(f.wt,'source.c'),'external mutation');
+  const read=await f.make().status(f.ref.sessionId);
+  assert.equal(read.continuation?.scheduledHandoff.decision,'stop');
+  assert.equal(read.evidenceFreshness,'stale');
+  await assert.rejects(f.make().resume({...f.ref,turnId:b,expectedRevision:s.revision}),/BUDGET_EXHAUSTED/);
+  const after=await f.make().status(f.ref.sessionId);
+  assert.equal(after.run?.revision,s.revision);assert.equal(after.run?.turnLease,undefined);
+});
+
+test('hybrid fallback refuses exhausted resume with missing approved lifecycle action despite fresh evidence',async t=>{
+  const f=await fixture(t,true,undefined,[{file:'new.c',operation:'create'}],3),a=randomUUID(),b=randomUUID();
+  let s=await f.goal.resume({...f.ref,turnId:a,expectedRevision:0});
+  s=await f.goal.edit({...f.ref,turnId:a,expectedRevision:s.revision},'source.c','bad','good',sha('bad'));
+  s=await f.goal.verify({...f.ref,turnId:a,expectedRevision:s.revision},'build');
+  s=await f.goal.checkpoint({...f.ref,turnId:a,expectedRevision:s.revision},'Missing create',true);
+  const read=await f.make().status(f.ref.sessionId);
+  assert.equal(read.evidenceFreshness,'current');assert.deepEqual(read.continuation?.pendingFiles,['new.c']);
+  assert.equal(read.continuation?.scheduledHandoff.decision,'stop');
+  await assert.rejects(f.make().resume({...f.ref,turnId:b,expectedRevision:s.revision}),/BUDGET_EXHAUSTED/);
+  assert.equal((await f.make().status(f.ref.sessionId)).run?.revision,s.revision);
+});
+
+test('hybrid fallback validates protected manifest even before first evidence',async t=>{
+  const f=await fixture(t,true);
+  await fs.writeFile(path.join(f.wt,'test.c'),'weakened');
+  const s=await f.make().status(f.ref.sessionId);
+  assert.equal(s.evidenceFreshness,'unavailable');
+  assert.equal(s.continuation?.scheduledHandoff.decision,'review');
+  assert.equal(s.continuation?.scheduledHandoff.resumeArgs,null);
+  assert.equal(s.run?.revision,0);
 });

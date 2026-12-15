@@ -4,6 +4,31 @@ import { dependenciesSatisfied } from './direct-goal-graph.js';
 export type ContinuationDisposition =
   'verify' | 'repair' | 'complete' | 'hold' | 'stop';
 
+// Chỉ mô tả quyền tiếp tục; client quyết định kích hoạt lượt ChatGPT.
+type ScheduledHandoff = {
+  decision: 'resume' | 'wait' | 'review' | 'stop';
+  reason: string;
+  resumeArgs: {sessionId:string;runId:string;expectedRevision:number;acknowledgeUncertain:false} | null;
+  requiresFreshTurnId: boolean;
+};
+
+function describeScheduledHandoff(state:DirectState,inFlight:boolean,nowMs:number):ScheduledHandoff {
+  const hold = (decision:'wait'|'review'|'stop',reason:string):ScheduledHandoff =>
+    ({decision,reason,resumeArgs:null,requiresFreshTurnId:false});
+  if(state.state==='completed'||state.state==='budget-exhausted')return hold('stop',state.state);
+  if(nowMs>=Date.parse(state.deadlineAt))return hold('stop','deadline-reached');
+  if(inFlight)return hold('wait','action-in-flight');
+  if(state.actions.some(a=>a.status==='pending'||a.status==='uncertain'))
+    return hold('review','reconcile-action');
+  if(state.state!=='active')return hold('review',state.state);
+  if(state.actions.length>=state.spec.maxActions)return hold('stop','action-budget-exhausted');
+  if(!state.spec.leaseRequired)return hold('review','lease-not-enabled');
+  if(state.turnLease&&nowMs<Date.parse(state.turnLease.expiresAt))return hold('wait','turn-lease-held');
+  return {decision:'resume',reason:'turn-lease-required',
+    resumeArgs:{sessionId:state.sessionId,runId:state.runId,expectedRevision:state.revision,acknowledgeUncertain:false},
+    requiresFreshTurnId:true};
+}
+
 export function describeDirectContinuation(state: DirectState, inFlight = false, nowMs = Date.now(), turnId?:string, observedPendingFiles?:string[]) {
   const remainingActions = state.spec.maxActions - state.actions.length;
   const pending = state.actions.some(action => action.status === 'pending');
@@ -52,6 +77,7 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
     version: 1 as const, disposition, reason, actionable, remainingActions,
     deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria, readyCriteria, pendingFiles,
     nextTool, args,
+    scheduledHandoff:describeScheduledHandoff(state,inFlight,nowMs),
     lease:{required:Boolean(state.spec.leaseRequired),active:leaseActive,owned:leaseOwned,
       expiresAt:state.turnLease?.expiresAt??null},
     trigger: { kind: 'client-controlled' as const, serverStartsModelTurn: false, automaticDispatch: false },

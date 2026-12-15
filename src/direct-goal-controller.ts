@@ -144,7 +144,8 @@ export class DirectGoalController {
       }catch{
         evidenceFreshness='unavailable';
         continuation={...continuation,disposition:'hold',reason:'evidence-revalidation-unavailable',actionable:false,nextTool:null,args:null,
-          instruction:'Inspect current worktree and protected files; re-read status before any mutation.'};
+          scheduledHandoff:{decision:'review',reason:'evidence-revalidation-unavailable',resumeArgs:null,requiresFreshTurnId:false},
+            instruction:'Inspect current worktree and protected files; re-read status before any mutation.'};
       }
     }
     return {run:s,executionMode:'chatgpt-direct',continuation,evidenceFreshness,

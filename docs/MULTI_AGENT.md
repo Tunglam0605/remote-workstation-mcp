@@ -532,6 +532,24 @@ lock for multiple independent server processes or a restriction on raw shell.
 Older runtime schemas cannot read lease-enabled records, so keep their state
 separate during rollback. DIRECT_TEST_TURN_LEASE=1 exercises the optional lease
 over actual MCP tool calls in the compiler/Node smoke.
+
+### Hybrid Goal Execution
+
+The active ChatGPT turn is the primary executor: continue eligible analyze,
+edit, verify and review steps immediately while time and action budgets permit.
+Official scheduled tasks are fallback recovery only, not mandatory phase gates.
+Do not wait for a scheduled turn when the current turn can safely proceed.
+The read-only scheduledHandoff contract returns resume, wait, review or stop.
+Resume requires an active leased-mode goal, no live lease or unresolved action,
+a fresh client-generated turn UUID and the observed revision. The resumeArgs
+never acknowledges uncertain work. In-flight execution or a held lease means
+wait; manual pause, blocked/interrupted state, unresolved actions or unavailable
+evidence mean review. Terminal state, deadline or exhausted actions mean stop.
+Checkpoint and release the lease only when handing off unfinished work safely.
+The fallback must re-read state, use the same run, preserve budgets and stop
+its own schedule at terminal state when the official client supports it.
+No server-side model invocation, browser impersonation or guaranteed immediate
+cross-turn trigger is provided. Hourly scheduled recovery can leave idle gaps.
 ### Verification dependency graph
 
 A Direct Goal criterion may declare dependsOn (up to 15 other criterion IDs,

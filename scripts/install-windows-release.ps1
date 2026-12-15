@@ -49,6 +49,84 @@ function Test-SamePath([string]$Left, [string]$Right) {
   )
 }
 
+function Assert-ManagedVersionSlot([string]$Root) {
+  if ([string]::IsNullOrWhiteSpace($Root)) { throw 'Version slot path is empty.' }
+  $item = Get-Item -LiteralPath $Root -ErrorAction Stop
+  $versions = Get-Item -LiteralPath $VersionsDir -ErrorAction Stop
+  if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      ($versions.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+      -not (Test-SamePath $item.Parent.FullName $versions.FullName)) {
+    throw "Runtime target is not a direct managed version slot: $Root"
+  }
+  $pkg = Get-Content -LiteralPath (Join-Path $item.FullName 'package.json') -Raw | ConvertFrom-Json
+  if ($pkg.name -ne 'remote-workstation-mcp' -or
+      [string]$pkg.version -notmatch '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$' -or
+      $item.Name -ne ('v' + [string]$pkg.version)) {
+    throw "Runtime slot identity mismatch: $Root"
+  }
+  $node = Get-Command node.exe -ErrorAction Stop
+  $actual = (& $node.Source (Join-Path $item.FullName 'dist\cli.js') --version 2>&1 | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or $actual -ne [string]$pkg.version) { throw "Runtime slot CLI version mismatch: $Root" }
+}
+
+function Write-VersionPointer([string]$File, [string]$Value) {
+  if (-not $Value) {
+    if (Test-Path -LiteralPath $File) { Remove-Item -LiteralPath $File -Force }
+    return
+  }
+  $nonce = [guid]::NewGuid().ToString('N')
+  $tmp = "$File.$nonce.tmp"
+  $backup = "$File.$nonce.bak"
+  try {
+    [IO.File]::WriteAllText($tmp, $Value + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+    if (Test-Path -LiteralPath $File) {
+      [IO.File]::Replace($tmp, $File, $backup, $true)
+    } else { [IO.File]::Move($tmp, $File) }
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Force }
+  }
+}
+
+# This transaction changes pointers and the stable launcher only.
+# Managed runtime restart/health belongs to the existing lifecycle controller.
+function Switch-VersionPointers([string]$Target) {
+  Assert-ManagedVersionSlot $Target
+  $lock = Join-Path $Base '.version-pointer-switch'
+  New-Item -ItemType Directory -Path $lock -ErrorAction Stop | Out-Null
+  $retain = $false
+  try {
+    $old = if (Test-Path -LiteralPath $CurrentFile) { (Get-Content -LiteralPath $CurrentFile -Raw).Trim() } else { '' }
+    $prior = if (Test-Path -LiteralPath $PreviousFile) { (Get-Content -LiteralPath $PreviousFile -Raw).Trim() } else { '' }
+    if ($old) { Assert-ManagedVersionSlot $old }
+    if ($prior) { Assert-ManagedVersionSlot $prior }
+    $journal = @{version=1; pid=$PID; old=$old; previous=$prior; next=$Target; startedAt=[DateTime]::UtcNow.ToString('o')}
+    [IO.File]::WriteAllText((Join-Path $lock 'journal.json'), ($journal | ConvertTo-Json -Compress), (New-Object Text.UTF8Encoding($false)))
+    try {
+      if ($old -and -not (Test-SamePath $old $Target)) { Write-VersionPointer $PreviousFile $old }
+      Write-VersionPointer $CurrentFile $Target
+      Write-StableLauncher $Target
+    } catch {
+      $failure = $_
+      try {
+        Write-VersionPointer $CurrentFile $old
+        Write-VersionPointer $PreviousFile $prior
+        if ($old) { Write-StableLauncher $old }
+      } catch {
+        $retain = $true
+        throw "VERSION_POINTER_RECOVERY_UNVERIFIED: inspect $lock; $($_.Exception.Message)"
+      }
+      throw $failure
+    }
+  } finally {
+    if (-not $retain) {
+      $journalFile = Join-Path $lock 'journal.json'
+      if (Test-Path -LiteralPath $journalFile) { Remove-Item -LiteralPath $journalFile -Force }
+      Remove-Item -LiteralPath $lock -Force
+    }
+  }
+}
+
 function Resolve-CommandPath([string]$Command, [string]$WingetId, [string[]]$KnownPaths = @()) {
   $existing = Get-Command $Command -ErrorAction SilentlyContinue
   if ($existing) { return $existing.Source }
@@ -319,9 +397,13 @@ if ($Rollback) {
   $previous = (Get-Content -Path $PreviousFile -Raw).Trim()
   if (-not (Test-Path $previous)) { throw "Previous runtime slot does not exist: $previous" }
   $current = if (Test-Path $CurrentFile) { (Get-Content -Path $CurrentFile -Raw).Trim() } else { '' }
-  Set-Content -Path $CurrentFile -Value $previous -Encoding utf8
-  if ($current) { Set-Content -Path $PreviousFile -Value $current -Encoding utf8 }
-  Write-StableLauncher $previous
+  if (-not $current) { throw 'Current runtime pointer missing; inspect manually.' }
+  Assert-ManagedVersionSlot $current
+  $interlock = Join-Path $current 'scripts\work-session-interlock-windows.ps1'
+  if (-not (Test-Path -LiteralPath $interlock -PathType Leaf)) { throw 'Runtime lifecycle interlock helper missing; inspect manually.' }
+  . $interlock
+  Assert-NoRwmcpActiveWorkSessionInterlocks -Operation 'version pointer rollback'
+  Switch-VersionPointers $previous
   Write-Host "Rolled back current runtime to: $previous" -ForegroundColor Green
   exit 0
 }
@@ -478,11 +560,14 @@ try {
   }
 
   $oldCurrent = if (Test-Path $CurrentFile) { (Get-Content -Path $CurrentFile -Raw).Trim() } else { '' }
-  if ($oldCurrent -and $oldCurrent -ne $Slot -and (Test-Path $oldCurrent)) {
-    Set-Content -Path $PreviousFile -Value $oldCurrent -Encoding utf8
+  if ($oldCurrent) {
+    Assert-ManagedVersionSlot $oldCurrent
+    $interlock = Join-Path $oldCurrent 'scripts\work-session-interlock-windows.ps1'
+    if (-not (Test-Path -LiteralPath $interlock -PathType Leaf)) { throw 'Runtime lifecycle interlock helper missing; inspect manually.' }
+    . $interlock
+    Assert-NoRwmcpActiveWorkSessionInterlocks -Operation 'version pointer install'
   }
-  Set-Content -Path $CurrentFile -Value $Slot -Encoding utf8
-  Write-StableLauncher $Slot
+  Switch-VersionPointers $Slot
   Install-TuiLauncher $NodeExe
   Install-Shortcut
   Initialize-AutoUpdate

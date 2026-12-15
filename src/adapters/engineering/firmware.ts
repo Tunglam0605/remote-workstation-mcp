@@ -12,6 +12,7 @@ import { EngineeringCommandRunner } from './command-runner.js';
 import { readEspIdfBuildMetadata } from './esp-idf-metadata.js';
 import type { EspIdfEnvironmentProfile } from './project-profile.js';
 import { resolveExecutable, resolveFirstExecutable } from './executable-resolver.js';
+import { resolveBuildTool } from './build-toolchain.js';
 import { HardwareDiscoveryAdapter } from './hardware-discovery.js';
 import { validateOpenOcdTargetConfig, validateProbeSerial } from './openocd-policy.js';
 import { classifyOpenOcdResult, openOcdAdapterSpeedArgs, openOcdSearchPathArgs, resolveOpenOcdExecutable, validateAdapterSpeedKhz } from './openocd-provider.js';
@@ -1090,12 +1091,12 @@ export class FirmwareAdapter {
       );
       return { project, provider: selected, result };
     } else if (selected === 'cmake') {
-      const cmake = await resolveFirstExecutable(['cmake']);
+      const cmake = await resolveBuildTool('cmake');
       if (!cmake) throw new Error('CMake is unavailable.');
       const buildAbsolute = await resolveExistingProjectPath(this.paths, workspace, projectPath, buildDir, 'buildDir');
       command = { program: cmake.path, args: ['--build', buildAbsolute] };
     } else {
-      const make = await resolveFirstExecutable(os.platform() === 'win32' ? ['mingw32-make', 'make'] : ['make', 'gmake']);
+      const make = await resolveBuildTool('make');
       if (!make) throw new Error('Make is unavailable.');
       command = { program: make.path, args: [] };
     }

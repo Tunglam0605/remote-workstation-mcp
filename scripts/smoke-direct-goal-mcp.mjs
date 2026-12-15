@@ -47,7 +47,7 @@ if(process.argv[2]==='--child'){
       ...Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(RWMCP_|OPENAI_|CODEX_|ANTIGRAVITY_|GOOGLE_|CLOUDFLARED_|MCP_)/i.test(k))),
       LOCALAPPDATA:root,APPDATA:root,XDG_CONFIG_HOME:root,RWMCP_POLICY:policy,RWMCP_HOSTS:hosts,RWMCP_LEASE:path.join(root,'no-lease.json'),RWMCP_AUDIT:path.join(root,'audit.jsonl'),
       RWMCP_CLIENT_ID:'direct-wire-test',RWMCP_CLIENT_TYPE:'mcp-client',DIRECT_SMOKE_ROOT:root,
-      PATH:[path.dirname(cmake),path.dirname(ninja),path.dirname(gcc),process.env.PATH].join(path.delimiter)
+      PATH:process.env.DIRECT_TEST_NO_TOOL_PATH==='1'? (process.env.PATH??'').split(path.delimiter).filter(d=>!([path.dirname(cmake),path.dirname(ninja),path.dirname(gcc)].some(p=>path.resolve(p).toLowerCase()===path.resolve(d).toLowerCase()))).join(path.delimiter):[path.dirname(cmake),path.dirname(ninja),path.dirname(gcc),process.env.PATH].join(path.delimiter)
     };
     proc=spawn(process.execPath,[script,'--child',runtime],{cwd:root,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
     proc.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-6000)});

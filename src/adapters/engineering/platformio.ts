@@ -2,7 +2,7 @@ import { PolicyEngine } from '../../policy.js';
 import { PathGuard } from '../../security/path-guard.js';
 import type { EngineeringCommandResult } from '../../engineering/types.js';
 import { EngineeringCommandRunner } from './command-runner.js';
-import { resolveFirstExecutable } from './executable-resolver.js';
+import { resolveBuildTool } from './build-toolchain.js';
 import { EngineeringResourceManager } from './resource-manager.js';
 
 function parseJson<T>(text: string, label: string): T {
@@ -48,7 +48,7 @@ export class PlatformioAdapter {
   ) {}
 
   private async executable(): Promise<string> {
-    const resolved = await resolveFirstExecutable(['pio', 'platformio']);
+    const resolved = await resolveBuildTool('platformio');
     if (!resolved) throw new Error('PlatformIO Core CLI is unavailable.');
     return resolved.path;
   }

@@ -71,3 +71,31 @@ ChatGPT can initiate a new model turn independently.
 - LangGraph synchronous checkpoints: https://docs.langchain.com/oss/javascript/langgraph/thinking-in-langgraph
 - MCP client capability negotiation: https://ts.sdk.modelcontextprotocol.io/capabilities
 No dependencies or source copied from these projects.
+
+## Toolchain discovery (Windows build preview, 2026-12-15)
+
+CMake, Make and PlatformIO build adapters use a dedicated bounded resolver.
+Selection precedence: explicit absolute owner executable override, absolute PATH
+entries, then documented standard install roots. CMake and Ninja inspect
+Program Files, Espressif tools/<tool>/<version> and the user's .espressif
+tools directories; PlatformIO checks the owner's .platformio/penv launcher.
+GCC and Ninja can be discovered for diagnostics, but existing configured CMake
+projects retain their selected compiler and generator; no automatic compiler
+switch or configuration is performed. Keil and ESP-IDF retain their existing
+provider-specific discovery. Multiple executable versions in one versioned root
+are rejected until the owner selects a path. No global PATH changes, package
+installation, hardware actions or arbitrary project-directory searches occur.
+
+Owner startup environment overrides (absolute executable paths):
+RWMCP_CMAKE_EXECUTABLE, RWMCP_NINJA_EXECUTABLE, RWMCP_GCC_EXECUTABLE,
+RWMCP_MAKE_EXECUTABLE, RWMCP_PLATFORMIO_EXECUTABLE.
+Missing/invalid overrides fail rather than silently falling back. The resolver
+does not change owner policy or grant new permissions. Known roots are not a
+security sandbox; executable trust remains the owner's responsibility.
+
+For a PATH-independent test on Windows, set DIRECT_TEST_NO_TOOL_PATH=1 for
+the smoke process only, then run node scripts/smoke-direct-goal-mcp.mjs.
+The test explicitly configures its temporary CMake cache with absolute compiler
+and generator paths, then calls Direct Goal verification through MCP with the
+tool directories excluded from the child PATH. The fixture does not run
+PlatformIO builds or mutate shared package caches.

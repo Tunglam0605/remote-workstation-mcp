@@ -439,7 +439,7 @@ test('owner monitor reports bounded recorded handoff summaries without dispatch 
   assert.equal(view.goals[0]?.leaseActive,true);
   assert.equal(view.counts.wait,1);
   assert.ok(!JSON.stringify(view).includes(turnId));
-  await f.store.update('owner',f.ref.sessionId,old=>({...old!,revision:old!.revision+1,state:'paused'}));
+  await f.store.update('owner',f.ref.sessionId,old=>({...old!,revision:old!.revision+1,state:'paused',turnLease:undefined}));
   view=await directGoalOwnerSummary(root);
   assert.equal(view.counts.review,1);
   assert.equal(view.goals[0]?.handoffReason,'paused');

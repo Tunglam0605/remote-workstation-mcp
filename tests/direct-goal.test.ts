@@ -448,3 +448,62 @@ test('owner monitor reports bounded recorded handoff summaries without dispatch 
   assert.equal(view.counts.stop,1);
   assert.equal(view.goals[0]?.handoffReason,'deadline-reached');
 });
+
+test('dynamic plan reorders approved criteria and strengthens dependencies with scoped evidence invalidation',async t=>{
+  const criteria:DirectSpec['criteria']=[
+    {id:'base',description:'Base',workflow:'firmware.build'},
+    {id:'extra',description:'Extra',workflow:'firmware.build'},
+    {id:'final',description:'Final',workflow:'firmware.build',dependsOn:['base']}];
+  const f=await fixture(t,true,criteria,undefined,12),turnId=randomUUID();
+  let s=await f.goal.resume({...f.ref,turnId,expectedRevision:0});
+  s=await f.goal.edit({...f.ref,turnId,expectedRevision:s.revision},'source.c','bad','good',sha('bad'));
+  for(const id of ['base','extra','final'])s=await f.goal.verify({...f.ref,turnId,expectedRevision:s.revision},id);
+  const before=s;
+  s=await f.goal.checkpoint({...f.ref,turnId,expectedRevision:s.revision},'Prioritize final after extra',false,
+    {order:['extra','base','final'],addDependencies:[{criterionId:'base',dependsOn:'extra'}]});
+  assert.deepEqual(s.spec.criteria.map(c=>c.id),['extra','base','final']);
+  assert.deepEqual(s.spec.criteria.find(c=>c.id==='base')?.dependsOn,['extra']);
+  assert.deepEqual(s.evidence.map(e=>e.criterionId),['extra']);
+  assert.equal(s.runId,before.runId);assert.equal(s.deadlineAt,before.deadlineAt);
+  assert.equal(s.spec.maxActions,before.spec.maxActions);assert.equal(s.actions.length,before.actions.length+1);
+  assert.equal(s.actions.at(-1)?.target,'plan-revision');
+  assert.deepEqual(s.spec.protectedFiles,before.spec.protectedFiles);
+  await assert.rejects(f.goal.complete({...f.ref,turnId,expectedRevision:s.revision}),/ACCEPTANCE_MISSING/);
+  for(const id of ['base','final'])s=await f.goal.verify({...f.ref,turnId,expectedRevision:s.revision},id);
+  assert.equal((await f.goal.complete({...f.ref,turnId,expectedRevision:s.revision})).state,'completed');
+});
+
+test('dynamic plan refuses unknown, missing, cyclic or duplicate criteria changes without consuming budget',async t=>{
+  const f=await fixture(t,true,[{id:'a',description:'A',workflow:'firmware.build'},
+    {id:'b',description:'B',workflow:'firmware.build',dependsOn:['a']}],undefined,8),turnId=randomUUID();
+  const s=await f.goal.resume({...f.ref,turnId,expectedRevision:0});
+  const ref={...f.ref,turnId,expectedRevision:s.revision};
+  for(const plan of [{order:['a']},{order:['a','a']},{order:['a','x']},
+    {addDependencies:[{criterionId:'a',dependsOn:'b'}]},
+    {addDependencies:[{criterionId:'b',dependsOn:'a'}]},
+    {addDependencies:[{criterionId:'b',dependsOn:'x'}]},
+    {order:['a','b']},{}]){
+    await assert.rejects(f.goal.checkpoint(ref,'invalid',false,plan),/DIRECT_GOAL_PLAN/);
+    assert.deepEqual(await f.store.get('owner',f.ref.sessionId),s);
+  }
+  await assert.rejects(f.goal.checkpoint({...ref,expectedRevision:0},'stale',false,{order:['b','a']}),/STALE_REVISION/);
+  await assert.rejects(f.goal.checkpoint({...ref,turnId:randomUUID()},'foreign',false,{order:['b','a']}),/LEASE_REQUIRED/);
+});
+
+test('dynamic plan preserves valid reorder evidence and refuses insufficient budget or changed protected manifest',async t=>{
+  const criteria:DirectSpec['criteria']=[{id:'a',description:'A',workflow:'firmware.build'},{id:'b',description:'B',workflow:'firmware.build'}];
+  const f=await fixture(t,true,criteria,undefined,4),turnId=randomUUID();
+  let s=await f.goal.resume({...f.ref,turnId,expectedRevision:0});
+  s=await f.goal.edit({...f.ref,turnId,expectedRevision:s.revision},'source.c','bad','good',sha('bad'));
+  s=await f.goal.verify({...f.ref,turnId,expectedRevision:s.revision},'a');
+  const ref={...f.ref,turnId,expectedRevision:s.revision};
+  await assert.rejects(f.goal.checkpoint(ref,'unaffordable',false,{addDependencies:[{criterionId:'a',dependsOn:'b'}]}),/DIRECT_GOAL_PLAN_BUDGET/);
+  assert.deepEqual(await f.store.get('owner',f.ref.sessionId),s);
+  await fs.writeFile(path.join(f.wt,'test.c'),'weakened');
+  await assert.rejects(f.goal.checkpoint(ref,'changed manifest',false,{order:['b','a']}),/PROTECTED_FILE_CHANGED/);
+  await fs.writeFile(path.join(f.wt,'test.c'),'assertion');
+  s=await f.goal.checkpoint(ref,'reorder only',false,{order:['b','a']});
+  assert.deepEqual(s.evidence.map(e=>e.criterionId),['a']);
+  s=await f.goal.verify({...f.ref,turnId,expectedRevision:s.revision},'b');
+  assert.equal((await f.goal.complete({...f.ref,turnId,expectedRevision:s.revision})).state,'completed');
+});

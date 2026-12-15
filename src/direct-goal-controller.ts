@@ -17,6 +17,7 @@ import type { WorkflowRunStore } from './workflow-run-store.js';
 type Identity = { principalId:string; sessionId:string; workspace:string; worktreePath:string };
 type GoalRef = { sessionId:string; runId:string; expectedRevision?:number; turnId?:string };
 const TURN_LEASE_MS = 300_000;
+const MANIFEST_READ_CONCURRENCY = 4;
 const digest=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const now=()=>new Date().toISOString();
 const concise=(v:unknown)=>String(v).replace(/(?:bearer\s+|(?:token|password|api[_-]?key|secret)\s*[:=]\s*)[^\s,;]+/gi,'[redacted]').slice(0,2048);
@@ -94,14 +95,30 @@ export class DirectGoalController {
     catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
     return this.fileHash(i,file);
   }
+  // Bounded read-only batches retain sorted digest order and settle all reads
+  // before returning an error. No hash is reused across action boundaries.
+  private async manifestHashes<T>(files:readonly string[],read:(file:string)=>Promise<T>){
+    const results:[string,T][]=[];
+    for(let offset=0;offset<files.length;offset+=MANIFEST_READ_CONCURRENCY){
+      const batch=files.slice(offset,offset+MANIFEST_READ_CONCURRENCY);
+      const settled=await Promise.allSettled(batch.map(read));
+      for(let j=0;j<settled.length;j++){
+        const item=settled[j]!;
+        if(item.status==='rejected')throw item.reason;
+        results.push([batch[j]!,item.value]);
+      }
+    }
+    return results;
+  }
   private async snapshot(i:Identity,spec:DirectSpec,protectedHashes?:Record<string,string>){
     const items:Record<string,string|null>=Object.create(null);
-    for(const file of [...spec.editableFiles,...spec.protectedFiles].sort())items[file]=await this.fileHash(i,file);
+    const files=[...spec.editableFiles,...spec.protectedFiles].sort();
+    for(const [file,hash] of await this.manifestHashes(files,file=>this.fileHash(i,file)))items[file]=hash;
     for(const file of spec.protectedFiles)if(protectedHashes&&items[file]!==protectedHashes[file])throw new Error('DIRECT_GOAL_PROTECTED_FILE_CHANGED: '+file);
     const lifecycleHashes:Record<string,string|null>=Object.create(null);
-    for(const entry of [...(spec.fileLifecycle??[])].sort((a,b)=>a.file<b.file?-1:a.file>b.file?1:0)){
-      const hash=await this.lifecycleHash(i,entry.file);
-      items[entry.file]=hash;lifecycleHashes[entry.file]=hash;
+    const lifecycle=(spec.fileLifecycle??[]).map(entry=>entry.file).sort();
+    for(const [file,hash] of await this.manifestHashes(lifecycle,file=>this.lifecycleHash(i,file))){
+      items[file]=hash;lifecycleHashes[file]=hash;
     }
     return {hash:digest(JSON.stringify(items)),protectedHashes:Object.fromEntries(spec.protectedFiles.map(f=>[f,items[f]!])),lifecycleHashes};
   }

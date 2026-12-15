@@ -646,3 +646,13 @@ explicitly. Never steal the lock automatically or delete a live interlock.
 This is cooperative journal integrity, not an OS sandbox or an atomic global
 restart-versus-workflow admission protocol. Older runtimes do not participate;
 mixed-version writers and manual external mutations remain unsupported.
+
+### Bounded manifest I/O
+
+Direct Goal reads the approved source and protected manifest in sorted batches
+of at most four concurrent read-only operations. Lifecycle paths are checked
+in a separate sorted phase, after protected hashes are validated. Each batch
+settles before errors propagate; the resulting digest retains its original
+ordering and encoding. No hashes are cached or reused across action boundaries.
+This reduces serial I/O waits, not the number of required checks. It does not
+provide an atomic filesystem snapshot against external writers.

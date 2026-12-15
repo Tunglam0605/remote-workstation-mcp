@@ -93,7 +93,7 @@ if [[ "$ROOT_REAL" != "$VERSION_REAL" ]]; then
   if [[ "$INSTALL_KIND" == "source" ]]; then
     TMP="$(mktemp -d)"
 
-    PACK="$(npm pack --pack-destination "$TMP" --silent)"
+    PACK="$(node scripts/pack-release.mjs "$TMP")"
     tar -xzf "$TMP/$PACK" --strip-components=1 -C "$VERSION_DIR"
   else
     (cd "$ROOT" && tar --exclude='./node_modules' --exclude='./.git' -cf - .) | tar -xf - -C "$VERSION_DIR"
@@ -104,7 +104,12 @@ else
 fi
 (
   cd "$VERSION_DIR"
-  npm install --omit=dev --no-audit --no-fund --ignore-scripts
+  if [[ -f npm-shrinkwrap.json ]]; then
+    npm ci --omit=dev --no-audit --no-fund --ignore-scripts
+  else
+    # Compatibility for immutable historical packages without a bundled lock.
+    npm install --omit=dev --no-audit --no-fund --ignore-scripts
+  fi
 )
 BUILT_VERSION="$(node "$VERSION_DIR/dist/cli.js" --version)"
 [[ "$BUILT_VERSION" == "$VERSION" ]] || { echo "Installed runtime version mismatch: package=$VERSION dist=$BUILT_VERSION" >&2; exit 1; }

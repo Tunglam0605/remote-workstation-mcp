@@ -58,6 +58,8 @@ jobs:
         run: node scripts/smoke-direct-goal-mcp.mjs
       - name: Direct Goal owner monitor
         run: node scripts/smoke-direct-goal-monitor.mjs
+      - name: Smoke-test locked Ubuntu package
+        run: bash scripts/smoke-package.sh
       - name: Generate CycloneDX SBOM
         run: npm sbom --sbom-format cyclonedx > rwmcp-sbom.cdx.json
       - uses: actions/upload-artifact@v4

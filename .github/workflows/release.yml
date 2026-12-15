@@ -62,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          PACK="$(npm pack --pack-destination release --silent)"
+          PACK="$(node scripts/pack-release.mjs release)"
           mv "release/$PACK" "release/remote-workstation-mcp-${RELEASE_TAG}.tgz"
           cp scripts/install-windows-release.ps1 release/install-windows.ps1
           cp scripts/install-windows-bootstrap.cmd release/install-windows.cmd

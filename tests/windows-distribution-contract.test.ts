@@ -442,25 +442,25 @@ test('Windows recovery circuit breaker persists cooldowns and opens after repeat
   assert.match(recovery, /Reset-RwmcpRecoveryCircuit/);
 });
 
-test('Windows installer refreshes stale non-current version slots from the verified package before activation', async () => {
+test('Windows installer preserves existing version slots and verifies all candidates before activation', async () => {
   const installer = await read('scripts/install-windows-release.ps1');
 
   const integrityHelper = installer.indexOf('function Test-ReleaseSlotMatchesPackage');
   const slotBranch = installer.indexOf('  if (Test-Path $Slot) {');
   const activeMismatch = installer.indexOf('Refusing in-place repair of an active slot', slotBranch);
-  const refreshBranch = installer.indexOf('Refreshing existing non-current runtime slot from the verified release package', slotBranch);
-  const removeSlot = installer.indexOf('Remove-Item -LiteralPath $Slot -Recurse -Force', refreshBranch);
-  const installSlot = installer.indexOf('  if (-not (Test-Path $Slot)) {', removeSlot);
+  const retained = installer.indexOf('Existing version slot $Slot differs from verified package', slotBranch);
+  const installSlot = installer.indexOf('  if (-not (Test-Path $Slot)) {', retained);
+  const cliCheck = installer.indexOf('Installed runtime version check failed; preserve slot for inspection', installSlot);
   const tunnelInstaller = installer.indexOf("$tunnelInstaller = Join-Path $Slot 'scripts\\install-openai-tunnel-windows.ps1'", installSlot);
   const activateSlot = installer.indexOf('  $oldCurrent =', tunnelInstaller);
 
   assert.ok(integrityHelper >= 0, 'release-slot package integrity helper must exist');
   assert.ok(slotBranch > integrityHelper, 'existing-slot handling must follow integrity helpers');
   assert.ok(activeMismatch > slotBranch, 'active stale slots must fail closed instead of being overwritten in place');
-  assert.ok(refreshBranch > activeMismatch, 'non-current existing slots must be refreshed from the verified package');
-  assert.ok(removeSlot > refreshBranch, 'stale non-current slot must be removed before reinstall');
-  assert.ok(installSlot > removeSlot, 'verified package must be installed after stale slot removal');
-  assert.ok(tunnelInstaller > installSlot, 'tunnel-client repair must run after slot installation/verification');
+  assert.ok(retained > activeMismatch, 'retained non-current slot mismatches must fail closed');
+  assert.ok(installSlot > retained, 'only an absent slot may be installed');
+  assert.doesNotMatch(installer.slice(slotBranch,installSlot),/Remove-Item -LiteralPath \$Slot -Recurse/);
+  assert.ok(cliCheck > installSlot && tunnelInstaller > cliCheck, 'both new and retained slots must pass the CLI check before integration staging');
   assert.ok(tunnelInstaller < activateSlot, 'tunnel-client repair must run before the slot is activated');
   assert.match(installer, /Get-FileHash -LiteralPath \$sourceFile\.FullName -Algorithm SHA256/);
   assert.match(installer, /Get-FileHash -LiteralPath \$targetFile -Algorithm SHA256/);

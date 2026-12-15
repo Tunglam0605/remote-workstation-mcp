@@ -171,7 +171,11 @@ try {
         ...process.env,
         PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter)
       };
-      await exec(npm, ['install','--omit=dev','--no-audit','--no-fund','--ignore-scripts'],{ cwd: versionDir, env: npmEnv });
+      if(await exists(path.join(versionDir,'npm-shrinkwrap.json'))){
+        await exec(npm, ['ci','--omit=dev','--no-audit','--no-fund','--ignore-scripts'],{ cwd: versionDir, env: npmEnv });
+      }else{
+        await exec(npm, ['install','--omit=dev','--no-audit','--no-fund','--ignore-scripts'],{ cwd: versionDir, env: npmEnv });
+      }
       await validateSlot(dataHome,versionDir);
       await verifyInstalledCli(versionDir,latest);
     } catch(error) {

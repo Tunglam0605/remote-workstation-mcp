@@ -9,6 +9,7 @@
   },
   "files": [
     "dist/**/*.js",
+    "npm-shrinkwrap.json",
     "assets/",
     "config/policy.example.yaml",
     "config/hosts.example.yaml",

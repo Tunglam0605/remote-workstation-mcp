@@ -104,7 +104,7 @@ try {
   Assert-ReleaseDigest $stableArchive $shaFile $assetName
   Push-Location $repoRoot
   try {
-    $packed = @(& npm.cmd pack --pack-destination $testRoot --silent)
+    $packed = @(& node scripts/pack-release.mjs $testRoot)
     if ($LASTEXITCODE -ne 0) { throw 'Candidate npm pack failed.' }
   } finally { Pop-Location }
   $candidateArchive = Join-Path $testRoot "remote-workstation-mcp-$CandidateVersion.tgz"

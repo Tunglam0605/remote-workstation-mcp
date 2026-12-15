@@ -429,8 +429,11 @@ try {
       }
       Write-Host "Runtime slot already active and verified against the release package: $Slot" -ForegroundColor Yellow
     } else {
-      Write-Host "Refreshing existing non-current runtime slot from the verified release package: $Slot" -ForegroundColor Yellow
-      Remove-Item -LiteralPath $Slot -Recurse -Force -ErrorAction Stop
+      # Never delete a retained version slot, especially the rollback target.
+      if (-not (Test-ReleaseSlotMatchesPackage $Slot $packageDir)) {
+        throw "Existing version slot $Slot differs from verified package; retain it and inspect explicitly."
+      }
+      Write-Host "Retained runtime slot matches verified package: $Slot" -ForegroundColor Yellow
     }
   }
 
@@ -439,13 +442,20 @@ try {
     Move-Item -Path $packageDir -Destination $Slot
     Push-Location $Slot
     try {
-      & $NpmExe install --omit=dev --no-audit --no-fund --ignore-scripts
-      if ($LASTEXITCODE -ne 0) { throw "npm install failed (exit $LASTEXITCODE)." }
-      $reportedVersion = (& $NodeExe dist/cli.js --version 2>&1 | Out-String).Trim()
-      if ($LASTEXITCODE -ne 0 -or $reportedVersion -notmatch [regex]::Escape($manifest.version)) {
-        throw "Installed runtime version check failed: $reportedVersion"
+      if (Test-Path -LiteralPath 'npm-shrinkwrap.json' -PathType Leaf) {
+        & $NpmExe ci --omit=dev --no-audit --no-fund --ignore-scripts
+      } else {
+        & $NpmExe install --omit=dev --no-audit --no-fund --ignore-scripts
       }
+      if ($LASTEXITCODE -ne 0) { throw "npm install failed (exit $LASTEXITCODE)." }
+
     } finally { Pop-Location }
+  }
+
+  # Check the actual retained or new CLI before running any integration installer.
+  $reportedVersion = (& $NodeExe (Join-Path $Slot 'dist\cli.js') --version 2>&1 | Out-String).Trim()
+  if ($LASTEXITCODE -ne 0 -or $reportedVersion -ne [string]$manifest.version) {
+    throw "Installed runtime version check failed; preserve slot for inspection: $reportedVersion"
   }
 
   # A release slot can already exist after an interrupted or partial install.

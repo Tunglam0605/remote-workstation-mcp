@@ -1,4 +1,4 @@
-﻿param(
+param(
   [string]$Archive = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -9,7 +9,7 @@ try {
   if ([string]::IsNullOrWhiteSpace($Archive)) {
     Push-Location $Root
     try {
-      $name = (& npm pack --pack-destination $Temp --silent | Select-Object -Last 1).Trim()
+      $name = (& node scripts/pack-release.mjs $Temp | Select-Object -Last 1).Trim()
       if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($name)) { throw 'npm pack failed.' }
       $Archive = Join-Path $Temp $name
     } finally { Pop-Location }
@@ -44,13 +44,19 @@ try {
   }
   Push-Location $PackageDir
   try {
-    & npm install --omit=dev --no-audit --no-fund --ignore-scripts
+    if (-not (Test-Path -LiteralPath 'npm-shrinkwrap.json' -PathType Leaf)) { throw 'Packed release dependency lock is missing.' }
+    & npm ci --omit=dev --no-audit --no-fund --ignore-scripts
     if ($LASTEXITCODE -ne 0) { throw 'Packed production dependency install failed.' }
     & node scripts/smoke-engineering-native.mjs
     if ($LASTEXITCODE -ne 0) { throw 'Packed engineering native smoke failed.' }
+    $env:DIRECT_TEST_BUILD_PROVIDER = 'node'
+    $env:DIRECT_TEST_TURN_LEASE = '1'
+    $env:DIRECT_TEST_FILE_LIFECYCLE = '1'
+    & node scripts/smoke-direct-goal-mcp.mjs
+    if ($LASTEXITCODE -ne 0) { throw 'Packed Direct Goal acceptance failed.' }
     $expected = (Get-Content package.json -Raw | ConvertFrom-Json).version
     $actual = (& node dist/cli.js --version | Out-String).Trim()
-    if ($actual -notmatch [regex]::Escape($expected)) { throw "Packed runtime version mismatch: expected $expected, got $actual" }
+    if ($LASTEXITCODE -ne 0 -or $actual -ne $expected) { throw "Packed runtime version mismatch: expected $expected, got $actual" }
     Write-Host "Windows packed release smoke passed for v$expected" -ForegroundColor Green
   } finally { Pop-Location }
 } finally {

@@ -35,6 +35,7 @@ test('Release workflow is the single reusable and tag-triggered publisher with c
   assert.match(workflow, /npm run plugin:validate/);
   assert.match(workflow, /npm sbom --sbom-format cyclonedx > release\/rwmcp-sbom\.cdx\.json/);
   assert.match(workflow, /Smoke-test packed Windows release/);
+  assert.match(workflow,/node scripts\/pack-release\.mjs release/);
   assert.doesNotMatch(workflow, /install-linux\.sh/);
   assert.match(workflow, /smoke-package-windows\.ps1 -Archive/);
 

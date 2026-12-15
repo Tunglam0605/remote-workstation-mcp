@@ -24,7 +24,7 @@ ARCHIVE="${1:-}"
 if [[ -z "$ARCHIVE" ]]; then
   mkdir -p "$TEMP/release"
   cd "$ROOT"
-  PACK="$(npm pack --pack-destination "$TEMP/release" --silent)"
+  PACK="$(node scripts/pack-release.mjs "$TEMP/release")"
   ARCHIVE="$TEMP/release/$PACK"
 elif [[ "$ARCHIVE" != /* ]]; then
   ARCHIVE="$ROOT/$ARCHIVE"
@@ -40,8 +40,10 @@ tar -xzf "$ARCHIVE" --strip-components=1 -C "$PKG"
 [[ -f "$PKG/scripts/install-windows-bootstrap.cmd" ]] || { echo "Packed release is missing scripts/install-windows-bootstrap.cmd" >&2; exit 1; }
 (
   cd "$PKG"
-  npm install --omit=dev --no-audit --no-fund --ignore-scripts
+  test -f npm-shrinkwrap.json
+  npm ci --omit=dev --no-audit --no-fund --ignore-scripts
   node scripts/smoke-engineering-native.mjs
+  DIRECT_TEST_BUILD_PROVIDER=node DIRECT_TEST_TURN_LEASE=1 DIRECT_TEST_FILE_LIFECYCLE=1 node scripts/smoke-direct-goal-mcp.mjs
 )
 
 VERSION="$(cd "$PKG" && node -p "require('./package.json').version")"
@@ -88,6 +90,8 @@ EOF
 
 (
   cd "$PKG"
+  XDG_CONFIG_HOME="$TEMP/config" \
+  LOCALAPPDATA="$TEMP/localappdata" \
   RWMCP_POLICY="$POLICY_RUNTIME" \
   RWMCP_HOSTS="$HOSTS_RUNTIME" \
   RWMCP_LEASE="$LEASE_RUNTIME" \

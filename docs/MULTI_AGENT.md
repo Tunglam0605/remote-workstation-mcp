@@ -587,3 +587,13 @@ claimed. Retain Git objects needed for rollback. Old records still load; older
 runtime schemas cannot load lifecycle-enabled records. DIRECT_TEST_FILE_LIFECYCLE=1
 exercises create/delete, rejected overwrite, rejected uncommitted deletion,
 protected files, rollback commit recovery and complete via real MCP.
+
+### Hybrid recovery at the action budget boundary
+
+A released or expired lease can be reclaimed at the exact action cap only to
+complete a goal with current evidence for every approved criterion and no pending
+file lifecycle intent. No further edit, verification or checkpoint is permitted
+at that cap. A stale manifest or incomplete file intent fails closed without
+persisting a new lease or revision. Idle leased status validates the protected
+manifest even before the first successful verification. Deadline and uncertainty
+rules still apply; the fallback never resets either budget or invokes a model.

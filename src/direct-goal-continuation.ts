@@ -12,7 +12,7 @@ type ScheduledHandoff = {
   requiresFreshTurnId: boolean;
 };
 
-function describeScheduledHandoff(state:DirectState,inFlight:boolean,nowMs:number):ScheduledHandoff {
+function describeScheduledHandoff(state:DirectState,inFlight:boolean,nowMs:number,workRemaining:boolean):ScheduledHandoff {
   const hold = (decision:'wait'|'review'|'stop',reason:string):ScheduledHandoff =>
     ({decision,reason,resumeArgs:null,requiresFreshTurnId:false});
   if(state.state==='completed'||state.state==='budget-exhausted')return hold('stop',state.state);
@@ -21,7 +21,7 @@ function describeScheduledHandoff(state:DirectState,inFlight:boolean,nowMs:numbe
   if(state.actions.some(a=>a.status==='pending'||a.status==='uncertain'))
     return hold('review','reconcile-action');
   if(state.state!=='active')return hold('review',state.state);
-  if(state.actions.length>=state.spec.maxActions)return hold('stop','action-budget-exhausted');
+  if(state.actions.length>=state.spec.maxActions&&workRemaining)return hold('stop','action-budget-exhausted');
   if(!state.spec.leaseRequired)return hold('review','lease-not-enabled');
   if(state.turnLease&&nowMs<Date.parse(state.turnLease.expiresAt))return hold('wait','turn-lease-held');
   return {decision:'resume',reason:'turn-lease-required',
@@ -77,7 +77,7 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
     version: 1 as const, disposition, reason, actionable, remainingActions,
     deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria, readyCriteria, pendingFiles,
     nextTool, args,
-    scheduledHandoff:describeScheduledHandoff(state,inFlight,nowMs),
+    scheduledHandoff:describeScheduledHandoff(state,inFlight,nowMs,missingCriteria.length>0||pendingFiles.length>0),
     lease:{required:Boolean(state.spec.leaseRequired),active:leaseActive,owned:leaseOwned,
       expiresAt:state.turnLease?.expiresAt??null},
     trigger: { kind: 'client-controlled' as const, serverStartsModelTurn: false, automaticDispatch: false },

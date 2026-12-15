@@ -130,7 +130,8 @@ export class DirectGoalController {
     let continuation=describeDirectContinuation(s,inFlight,Date.now(),turnId);
     let evidenceFreshness:'not-checked'|'current'|'stale'|'unavailable'='not-checked';
     // Status is read-only: report current readiness without silently changing durable evidence.
-    if(s.state==='active'&&!inFlight&&!s.actions.some(a=>a.status==='pending')&&(s.evidence.length||s.spec.fileLifecycle?.length)){
+    if(s.state==='active'&&!inFlight&&!s.actions.some(a=>a.status==='pending')&&
+      Date.now()<Date.parse(s.deadlineAt)&&(s.spec.leaseRequired||s.evidence.length||s.spec.fileLifecycle?.length)){
       try{
         const i=await this.identity(sessionId);
         this.check(s,i,s.runId);
@@ -312,14 +313,21 @@ export class DirectGoalController {
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
       const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);
       if(s.state==='completed'||s.state==='budget-exhausted')throw new Error('DIRECT_GOAL_TERMINAL');
-      if(Date.now()>=Date.parse(s.deadlineAt)||(s.actions.length>=s.spec.maxActions&&
-        !(s.state==='active'&&s.spec.criteria.every(c=>s.evidence.some(e=>e.criterionId===c.id)))))
+      if(Date.now()>=Date.parse(s.deadlineAt))throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
+      const exhausted=s.actions.length>=s.spec.maxActions;
+      if(exhausted&&(s.state!=='active'||!s.spec.criteria.every(c=>s.evidence.some(e=>e.criterionId===c.id))))
         throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
       this.claimLease(s,ref);
       if(s.actions.some(a=>a.status==='pending'||a.status==='uncertain')&&!acknowledgeUncertain)throw new Error('DIRECT_GOAL_ACKNOWLEDGEMENT_REQUIRED');
       const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
+      const evidence=s.evidence.filter(e=>e.snapshot===snapshot.hash);
+      // At the exact cap, resume may only enable completion, never further repair.
+      const pendingFiles=(s.spec.fileLifecycle??[]).some(f=>(snapshot.lifecycleHashes[f.file]===null)===(f.operation==='create'));
+      if(Date.now()>=Date.parse(s.deadlineAt)||(exhausted&&(pendingFiles||
+        !s.spec.criteria.every(c=>evidence.some(e=>e.criterionId===c.id)))))
+        throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
       for(const a of s.actions)if(a.status==='pending'){a.status='uncertain';a.endedAt=now();a.detail='Interrupted; explicitly acknowledged without replay.';}
-      s.evidence=s.evidence.filter(e=>e.snapshot===snapshot.hash);
+      s.evidence=evidence;
       s.state='active';delete s.reason;s.revision++;return s;
     }));
   }

@@ -407,3 +407,53 @@ Pause automatic repair by creating the owner hold file with `touch ~/.config/rem
 **Reboot persistence:** the user service needs a running systemd user manager. Both observed nodes currently report `Linger=no`: automatic launch at boot *before interactive login* is **not yet certified**. Enabling linger requires authorized local admin action (`sudo loginctl enable-linger <local-user>`); the RWMCP Full Control policy does not grant sudo. A real reboot smoke test is required before declaring unattended cold-boot support.
 
 Linux runtime update policy is `RWMCP_UPDATE_MODE=notify`. Do not silently install Windows-only upstream releases. Keep one tested rollback slot in `previous` and independent signed/source evidence for any future Ubuntu package.
+
+## Cross-platform candidate packaging and lifecycle (2026-12-15)
+
+Use `node scripts/pack-release.mjs <existing-output-directory>` for new release
+candidates. It runs existing prepack gates, stages an archive in a temporary
+directory, embeds the exact source package-lock.json as npm-shrinkwrap.json,
+checks the packaged file inventory and lock contents, and refuses overwrite.
+New installers and packed smokes use npm ci --omit=dev --ignore-scripts. Historical
+immutable packages without a lock retain the previous npm install fallback.
+Identical dependency locks are not a promise of identical archive bytes across
+operating systems. Qualify the actual canonical release artifact on each target.
+
+Linux: extract the package into a disposable directory, set explicit isolated
+RWMCP_HOME and RWMCP_CONFIG_HOME, then run scripts/install-user.sh --stage-only.
+This stages a new version without current/previous pointer changes or systemd
+registration. Existing version slots are not deleted or overwritten. An
+explicit install of a newer version on an existing node stages the package and
+uses the shared lifecycle transaction; existing service configuration is retained.
+
+Install, update, rollback and the Ubuntu watchdog share a .lifecycle-lock
+directory in RWMCP_HOME. Before switching, validate the target CLI, current
+health and Work Session interlocks; record the old/current/previous targets in
+switch.json. Explicit rollback may recover an unhealthy current. A failed
+activation restores both original pointers, restarts the original service and
+checks its exact version. On unverified recovery or abrupt process termination
+the lock/journal remains for owner inspection. Do not automatically remove a
+retained lock, guess its age, replay operations or assume service health. The
+cooperative lock does not coordinate older scripts or arbitrary owner shell.
+Managed service/tunnel restart on a real node requires independent acceptance.
+
+On Windows, installer version-pointer switching validates direct retained slots,
+manifest and executable version, checks the existing Work Session interlock,
+records original pointer values in .version-pointer-switch/journal.json and
+uses unique atomic pointer replacements. Existing mismatched slots fail closed.
+The direct installer -Rollback operation changes pointers and stable launcher
+only; the managed launcher owns stop/start, recovery supervision and tunnel
+acceptance. A failed pointer restoration retains its journal. Do not bypass the
+managed controller or remove a retained transaction lock without inspection.
+
+Disposable acceptance commands:
+
+- Linux: node scripts/smoke-linux-version-switch.mjs <installed-baseline-slot> <staged-candidate-slot>
+- Windows: scripts/smoke-windows-version-pointers.ps1 -BaselineSlot <baseline> -CandidateSlot <candidate>
+
+Both copy only package/runtime files into temporary roots. Linux exercises
+actual separate HTTP MCP processes, version activation, reverse rollback and
+injected candidate launch failure with real recovery health. Windows exercises
+real installer pointer/launcher rollback, exact CLI identity, reverse rollback,
+missing previous, foreign path, active interlock and existing pointer lock.
+Neither invokes production systemd or managed Windows service restart.

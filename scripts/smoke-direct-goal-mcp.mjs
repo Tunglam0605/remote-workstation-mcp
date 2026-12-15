@@ -21,13 +21,26 @@ if(process.argv[2]==='--child'){
   await new StdioTransportProvider().start(()=>buildServer(ctx));
 }else{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'rwmcp-direct-wire-'));
-  const cmake=process.env.DIRECT_TEST_CMAKE??'C:/Espressif/tools/cmake/4.0.3/bin/cmake.exe';
-  const ninja=process.env.DIRECT_TEST_NINJA??'C:/Espressif/tools/ninja/1.12.1/ninja.exe';
-  const gcc=process.env.DIRECT_TEST_CC??path.join(process.env.USERPROFILE??os.homedir(),'.platformio/packages/toolchain-gccmingw32/bin/gcc.exe');
+  const windows=process.platform==='win32';
+  const {resolveBuildTool}=await load('adapters/engineering/build-toolchain.js');
+  const provider=process.env.DIRECT_TEST_BUILD_PROVIDER??(windows?'cmake':'make');
+  assert.ok(['cmake','make'].includes(provider),'Unsupported smoke build provider');
+  const resolveTool=async (name,override)=>{
+    const executable=override??(await resolveBuildTool(name))?.path;
+    assert.ok(executable && path.isAbsolute(executable),'Missing '+name+'; install or select an existing absolute path');
+    await fs.access(executable);
+    return executable;
+  };
+  const cmake=provider==='cmake'?await resolveTool('cmake',process.env.DIRECT_TEST_CMAKE):undefined;
+  const ninja=provider==='cmake'?await resolveTool('ninja',process.env.DIRECT_TEST_NINJA):undefined;
+  const make=provider==='make'?await resolveTool('make',process.env.DIRECT_TEST_MAKE):undefined;
+  const gcc=await resolveTool('gcc',process.env.DIRECT_TEST_CC);
+  const binary=windows?'goal_check.exe':'goal_check';
+  const toolDirs=[cmake,ninja,make,gcc].filter(Boolean).map(p=>path.dirname(p));
   const exec=(exe,args,cwd)=>execFileSync(exe,args,{cwd,encoding:'utf8',windowsHide:true,timeout:30000,stdio:['ignore','pipe','pipe']});
   let proc,stderr='',seq=0; const pending=new Map();
   try{
-    for(const tool of [cmake,ninja,gcc])await fs.access(tool);
+    // Tools resolved before starting the isolated server; no installation.
     const workspace=path.join(root,'workspace'),repo=path.join(workspace,'fixture');
     await fs.mkdir(path.join(repo,'.rwmcp'),{recursive:true});await fs.mkdir(path.join(repo,'src'));await fs.mkdir(path.join(repo,'include'));
     const bad='#pragma once\n#define CLAMP_VALUE(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (lo) : (v)))\n';
@@ -35,9 +48,17 @@ if(process.argv[2]==='--child'){
     const tests='#include "limit.h"\n#include <stdio.h>\ntypedef char check_low[(CLAMP_VALUE(-1,0,100)==0)?1:-1];\ntypedef char check_mid[(CLAMP_VALUE(50,0,100)==50)?1:-1];\ntypedef char check_high[(CLAMP_VALUE(120,0,100)==100)?1:-1];\nint main(void) { if(CLAMP_VALUE(-1,0,100)!=0 || CLAMP_VALUE(50,0,100)!=50 || CLAMP_VALUE(120,0,100)!=100) return 1; puts("CLAMP_ASSERTIONS_3_PASS"); return 0; }\n';
     await fs.writeFile(path.join(repo,'include','limit.h'),bad);
     await fs.writeFile(path.join(repo,'src','acceptance.c'),tests);
-    await fs.writeFile(path.join(repo,'CMakeLists.txt'),'cmake_minimum_required(VERSION 3.15)\nproject(goal_fixture C)\nadd_executable(goal_check src/acceptance.c)\ntarget_include_directories(goal_check PRIVATE include)\nadd_custom_command(TARGET goal_check POST_BUILD COMMAND $<TARGET_FILE:goal_check>)\n');
+    const buildFile=provider==='cmake'?'CMakeLists.txt':'Makefile';
+    if(provider==='cmake'){
+      await fs.writeFile(path.join(repo,buildFile),'cmake_minimum_required(VERSION 3.15)\nproject(goal_fixture C)\nadd_executable(goal_check src/acceptance.c)\ntarget_include_directories(goal_check PRIVATE include)\nadd_custom_command(TARGET goal_check POST_BUILD COMMAND $<TARGET_FILE:goal_check>)\n');
+    }else{
+      // GNU make is already available on Ubuntu nodes; preserve immutable recipe.
+      assert.ok(!windows,'Make smoke is Linux-only; use CMake on Windows');
+      assert.match(gcc,/^\/[A-Za-z0-9_./-]+$/,'Compiler path must be safe for this disposable Makefile');
+      await fs.writeFile(path.join(repo,buildFile),'.PHONY: all\nall:\n\tmkdir -p build\n\t'+gcc+' -std=c11 -Iinclude src/acceptance.c -o build/goal_check\n\t./build/goal_check\n');
+    }
     await fs.writeFile(path.join(repo,'.gitignore'),'build/\n');
-    await fs.writeFile(path.join(repo,'.rwmcp','project.yaml'),JSON.stringify({version:1,id:'direct-compiler-fixture',kind:'generic',firmware:{buildProvider:'cmake',buildDir:'build'}}));
+    await fs.writeFile(path.join(repo,'.rwmcp','project.yaml'),JSON.stringify({version:1,id:'direct-compiler-fixture',kind:'generic',firmware:{buildProvider:provider,buildDir:'build'}}));
     exec('git',['init','-q'],repo);exec('git',['config','core.autocrlf','false'],repo);exec('git',['add','.'],repo);
     exec('git',['-c','user.name=Direct Goal Acceptance','-c','user.email=goal-test@localhost','commit','-qm','test: seed clamp source fault'],repo);
     const policy=path.join(root,'policy.yaml'),hosts=path.join(root,'hosts.yaml');
@@ -47,7 +68,7 @@ if(process.argv[2]==='--child'){
       ...Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(RWMCP_|OPENAI_|CODEX_|ANTIGRAVITY_|GOOGLE_|CLOUDFLARED_|MCP_)/i.test(k))),
       LOCALAPPDATA:root,APPDATA:root,XDG_CONFIG_HOME:root,RWMCP_POLICY:policy,RWMCP_HOSTS:hosts,RWMCP_LEASE:path.join(root,'no-lease.json'),RWMCP_AUDIT:path.join(root,'audit.jsonl'),
       RWMCP_CLIENT_ID:'direct-wire-test',RWMCP_CLIENT_TYPE:'mcp-client',DIRECT_SMOKE_ROOT:root,
-      PATH:process.env.DIRECT_TEST_NO_TOOL_PATH==='1'? (process.env.PATH??'').split(path.delimiter).filter(d=>!([path.dirname(cmake),path.dirname(ninja),path.dirname(gcc)].some(p=>path.resolve(p).toLowerCase()===path.resolve(d).toLowerCase()))).join(path.delimiter):[path.dirname(cmake),path.dirname(ninja),path.dirname(gcc),process.env.PATH].join(path.delimiter)
+      PATH:process.env.DIRECT_TEST_NO_TOOL_PATH==='1'&&windows? (process.env.PATH??'').split(path.delimiter).filter(d=>!toolDirs.some(p=>path.resolve(p).toLowerCase()===path.resolve(d).toLowerCase())).join(path.delimiter):[...toolDirs,process.env.PATH].join(path.delimiter)
     };
     proc=spawn(process.execPath,[script,'--child',runtime],{cwd:root,env,stdio:['pipe','pipe','pipe'],windowsHide:true});
     proc.stderr.on('data',chunk=>{stderr=(stderr+chunk.toString()).slice(-6000)});
@@ -74,8 +95,8 @@ if(process.argv[2]==='--child'){
     const {session}=await tool('work_session_create',{name:'Direct compiler smoke',workspace:'smoke',projectPath:'fixture'});
     const wt=await tool('work_session_worktree_prepare',{sessionId:session.id,workspace:'smoke',repoPath:'fixture'});
     const wtAbs=path.join(workspace,wt.worktreePath);
-    exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
-    const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:['include/limit.h'],protectedFiles:['src/acceptance.c','CMakeLists.txt','.rwmcp/project.yaml'],criteria:[{id:'compile-test',description:'Compile and execute all three assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:3}});
+    if(provider==='cmake')exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
+    const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:['include/limit.h'],protectedFiles:['src/acceptance.c',buildFile,'.rwmcp/project.yaml'],criteria:[{id:'compile-test',description:'Compile and execute all three assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:3}});
     const ref={sessionId:session.id,runId:start.runId};
     await assert.rejects(tool('work_direct_goal_complete',ref),/ACCEPTANCE_MISSING/);
     const failed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
@@ -97,8 +118,8 @@ if(process.argv[2]==='--child'){
     assert.equal(await fs.readFile(path.join(wtAbs,'src','acceptance.c'),'utf8'),tests);
     assert.equal(await fs.readFile(path.join(wtAbs,'include','limit.h'),'utf8'),good);
     assert.equal(await fs.readFile(path.join(repo,'include','limit.h'),'utf8'),bad);
-    assert.equal(exec(path.join(wtAbs,'build','goal_check.exe'),[],wtAbs).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,realCompiler:true},null,2));
+    assert.equal(exec(path.join(wtAbs,'build',binary),[],wtAbs).trim(),'CLAMP_ASSERTIONS_3_PASS');
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,realCompiler:true},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

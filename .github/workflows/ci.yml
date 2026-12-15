@@ -9,6 +9,35 @@ permissions:
   contents: read
 
 jobs:
+  build-test-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run supply-chain:validate
+      - run: npm run security:scan
+      - run: npm run typecheck
+      - run: npm run architecture:check
+      - run: npm test
+      - run: npm run build
+      - run: npm run plugin:validate
+      - name: Direct Goal compiler integration (GNU Make/GCC)
+        run: node scripts/smoke-direct-goal-mcp.mjs
+      - name: Direct Goal owner monitor
+        run: node scripts/smoke-direct-goal-monitor.mjs
+      - name: Generate CycloneDX SBOM
+        run: npm sbom --sbom-format cyclonedx > rwmcp-sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rwmcp-sbom-ubuntu
+          path: rwmcp-sbom.cdx.json
+
   build-test-windows:
     runs-on: windows-latest
     steps:

@@ -47,7 +47,7 @@ try{
   const updated=capText.replace(/^export const SERVER_VERSION = .*;$/m,"export const SERVER_VERSION = '"+version+"';");
   assert.notEqual(updated,capText);
   await fs.writeFile(cap,updated);await fs.rm(cap+'.map',{force:true});
-  for(const file of ['docs/direct-goal.md','scripts/smoke-direct-goal-mcp.mjs','scripts/stage-toolchain-preview.mjs'])
+  for(const file of ['docs/MULTI_AGENT.md','scripts/smoke-direct-goal-mcp.mjs','scripts/stage-toolchain-preview.mjs'])
     await fs.copyFile(path.join(source,file),path.join(target,file));
   manifest.version=version;await fs.writeFile(path.join(target,'package.json'),JSON.stringify(manifest,null,2)+'\n');
   const patched={};

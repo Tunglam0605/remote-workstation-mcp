@@ -58,7 +58,7 @@ try{
   }
   const patchedServer=liveServer.replace(oldInstruction,nextLine.trim().slice(1,-2));
   await fs.writeFile(path.join(target,'dist/server.js'),patchedServer);await fs.rm(path.join(target,'dist/server.js.map'),{force:true});
-  for(const file of [...assets,'assets/moonlight/direct-goals.html','assets/moonlight/direct-goals.js','docs/direct-goal.md','scripts/smoke-direct-goal-mcp.mjs','scripts/smoke-direct-goal-monitor.mjs','scripts/stage-direct-goal-preview.mjs'])
+  for(const file of [...assets,'assets/moonlight/direct-goals.html','assets/moonlight/direct-goals.js','docs/MULTI_AGENT.md','scripts/smoke-direct-goal-mcp.mjs','scripts/smoke-direct-goal-monitor.mjs','scripts/stage-direct-goal-preview.mjs'])
     await fs.copyFile(path.join(source,file),path.join(target,file));
   manifest.version=version;await fs.writeFile(path.join(target,'package.json'),JSON.stringify(manifest,null,2)+'\n');
   const patched={};

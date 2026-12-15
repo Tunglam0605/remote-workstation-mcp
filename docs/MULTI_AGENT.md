@@ -284,3 +284,216 @@ guarantee that all future file operations are authorized.
 For read-only audit tasks, the owner need only authorize read access,
 not `write_file` or unrestricted terminal execution. Keep Work Session
 isolation and independently review agent results even when dispatch succeeds.
+
+---
+
+The following sections preserve the autonomous delegated Goal protocol and its acceptance history.
+
+## Autonomous Goal Loop (experimental V3)
+
+### Contract
+
+ChatGPT interprets the user prompt, project scope, constraints and acceptance criteria. The workstation runs the approved DAG independently of the initiating request. The loop is bounded, owner/session scoped and uses existing scheduler, worktree, leases, interlocks, provider policy and durable Task Attempts. The assistant does not continue reasoning inside an inactive ordinary chat.
+
+#### Launch sequence
+
+1. Verify node identity and workspace; create/resume an explicit Work Session and prepare its isolated Git worktree.
+2. Create an Objective containing the original goal and acceptance criteria.
+3. Decompose into implementation and verification tasks. For repairable verification, use an existing AI source-edit task as a direct dependency; bind the verification to the exact session worktree, not the original repository.
+4. Call work_goal_start with the session/objective IDs, maxWaves (32 default), maxMinutes (60 default), maxParallel (1 default). Optional maxRepairs (0 default, 0–8), repairRules (verificationTaskId/templateTaskId pairs), acceptanceTaskIds (explicit isolated software verification tasks).
+5. Observe work_goal_status and work_objective_summary/attempts/timeline. Use work_goal_pause to pause after the current wave; work_goal_resume resumes the same run with its original budget. Review checkpoint and attempts before restart.
+
+#### Bounded adaptive correction
+
+With opt-in repair rules, a single failed verification from the allowlist (firmware.build, platformio.build, ros2.build, ros2.test) may trigger an atomic graph update. The failed generation must have a matching durable failed Task Attempt and Workflow Run. The repair is a new source-edit task using an existing succeeded Codex/Antigravity template's scope and execution binding, with instructions to diagnose and correct the software failure. The same verification task is advanced to a fresh generation and depends on the repair. The old attempt remains immutable. No arbitrary AI-produced graph mutations, provider registration, permissions, new goals or hardware replay are permitted.
+
+Blocked, cancelled, missing evidence, non-isolated paths, failed repair workers, multiple simultaneous failures, modified plans and exhausted repair or wave budgets stop rather than blindly retry. A build/test failure may still be non-code-related (e.g. unavailable toolchain); the repair worker must stop on an environmental or authority blocker. The elapsed-time limit and pause take effect between waves, not by hard-preempting a running worker.
+
+#### Evidence and checkpoints
+
+Configured acceptance IDs and repair-rule verification IDs require matching successful current-generation Task Attempt and Workflow Run records. Verification must start after all source-edit/repair tasks finish; stale evidence blocks completion. Evidence is scoped to selected software workflows, not proof of full behavioral equivalence or hardware acceptance. Without acceptance IDs, completion means DAG success only.
+
+A latest checkpoint per principal/session/objective is stored in the local goal-checkpoints directory with atomic replacement. After runtime restart, active checkpoints are reported as interrupted; no silent re-execution. Explicit resume revalidates the current graph and preserves the original run budget; explicit new runs have a new budget and retain required acceptance IDs. The checkpoint is not an authorization credential. Runtime deployment must use a single authoritative process for a given node/store, consistent with existing RWMCP state stores.
+
+#### Example prompt (natural-language convention)
+
+ /goal start
+ Project: <authorized repository>
+ Objective: Implement the approved change and verify behavior.
+ Constraints: Preserve production logic and API; use the project skill; isolated branch only.
+ Acceptance: build and named regression tests pass; evidence and diff available.
+ Budget: 32 waves, 60 minutes, up to 2 software repair cycles.
+ Never flash, deploy, push, alter hardware, or change permissions without separate approval.
+
+The slash-style command is a convention interpreted by the connected assistant. The backend adapts within explicitly approved repair templates; arbitrary model-driven replanning of the whole goal is not implemented. Workers must already be configured and authorized.
+
+### V3: reference-driven reliability improvements
+
+| Reference | Design pattern adopted in RWMCP | Source |
+| --- | --- | --- |
+| OpenAI Agents SDK (TypeScript) | Preserve run identity, turn/wave counters and deadlines on resume; guard execution at the dispatch boundary; trace lifecycle events. | https://github.com/openai/openai-agents-js ; https://openai.github.io/openai-agents-js/guides/running-agents/ |
+| LangGraph | Persist execution configuration and state; explicit interrupt/resume with the same identity. | https://github.com/langchain-ai/langgraph ; https://docs.langchain.com/oss/javascript/langgraph/thinking-in-langgraph |
+| Microsoft AutoGen | Composable stopping conditions: deadline, repair budget, failed evidence, changed plan and no progress. | https://github.com/microsoft/autogen ; https://microsoft.github.io/autogen/stable/user-guide/agentchat-user-guide/tutorial/termination.html |
+| OpenHands | Stop when claimed progress does not correspond to an observed task-state transition. This is a narrow graph-level detector, not full agent-loop semantic analysis. | https://github.com/OpenHands/OpenHands ; https://github.com/OpenHands/software-agent-sdk/blob/main/openhands-sdk/openhands/sdk/conversation/stuck_detector.py |
+| Temporal | Separate orchestration from side-effecting activities; persist reservation before dispatch; use existing immutable generation attempts instead of automatic replay. | https://github.com/temporalio/temporal ; https://github.com/temporalio/documentation/blob/main/docs/encyclopedia/retry-policies.mdx |
+| OpenAI Codex | Retain scoped coding workers as executors instead of replacing the workstation policy layer. | https://github.com/openai/codex |
+
+References reviewed 2026-12-14. These are architectural references, not dependencies or copied source. Native RWMCP TypeScript services remain authoritative.
+
+#### Resume and trace
+
+- work_goal_resume(workSessionId, objectiveId, runId) restores an explicitly paused or interrupted V3 run with its original wave/repair counts, deadline, repair rules and concurrency settings.
+- Time spent paused counts against the original deadline. Wave reservation is persisted before dispatch; an interrupted reserved wave is conservatively counted. Successful generations are not replayed.
+- A changed approved plan, running/cancelled task or exhausted budget refuses resume. A V2 checkpoint without execution configuration cannot safely resume; inspect it and explicitly start a new run.
+- Starting with newRun=true explicitly replaces a paused/interrupted run's budget; ordinary start refuses accidental reset. An exhausted/terminal run may be explicitly started as a new run. No runtime auto-restart of a goal.
+- The status includes a bounded sequence of up to 256 lifecycle events. Task Attempts and Workflow Runs remain the full evidence for task execution. Checkpoint input is validated and bounded, and reads/writes are serialized in one authoritative runtime.
+- A terminal status with settling=true is still flushing its final checkpoint; wait until settling=false before issuing start/resume. Pause is cooperative.
+- Before each execution, an atomic task-store guard verifies the approved plan hash and the actual task binding. This prevents stale scheduler snapshots from starting changed plans. In-flight operations remain subject to existing cancellation/policy mechanisms.
+- The graph-level no-progress guard requires each selected READY task to reach a durable terminal state of the same generation. It does not certify semantic quality or detect all repeated code edits.
+
+#### Remaining work
+
+This is not the native ChatGPT or Codex goal command. General model-driven replanning, independent semantic review with structured criteria, automatic final re-verification after later edits, and production-runtime integration still need implementation and real provider end-to-end acceptance. No new provider credentials, dependencies, permission grants or automatic production deployment are introduced.
+
+### Windows preview acceptance (December 14 build)
+
+From the Goal Engine source root, run npm run build and node scripts/smoke-goal-mcp.mjs.
+The smoke uses a real MCP stdio server and real tool registration, Work Session, Objective, Scheduler, Task Attempt and Goal Loop code. Its fixture provider runs two dependent operations and verifies pause/resume, unchanged run ID and deadline, and exactly one dispatch per task. It creates a temporary configuration root and removes it afterwards. It does not use real AI accounts, hardware or the active tunnel.
+
+For the installed 0.71.2-dev.20261201 Windows base, scripts/stage-goal-preview.mjs accepts the installed package path and a NEW preview directory. It verifies baseline compiled modules against the known Git source before overlaying Goal-related modules, preserving unrelated December 1 modules. It does not modify current.txt, previous.txt, settings, permission grants, services or secure tunnel. Use node scripts/smoke-goal-mcp.mjs from the preview directory to repeat the test. The manifest records source commit and module hashes. This is a local engineering preview, not an official signed/released update. Activate a production update only through the owner-managed official release process.
+
+Goal /goal start is a natural-language convention, not a built-in ChatGPT slash command. Actual ChatGPT Web usage requires the new tools to be exposed by a supported installed runtime and refreshed app tool definitions. The fixture test cannot prove real model-driven planning, provider authentication or semantic acceptance.
+
+---
+
+Direct Goal uses the same Work Session infrastructure, but ChatGPT is the only planner and editor.
+
+## ChatGPT Direct Goal V1
+
+### Intent
+The ChatGPT client is the sole reasoning and coding controller. RWMCP is the
+bounded action and evidence runtime. Direct mode never invokes Codex,
+Antigravity, another model, or the delegated Goal Loop.
+
+This is a prompt convention, not a native /goal command. A plugin cannot
+guarantee a new ChatGPT turn after a response terminates. The operator can
+resume using the same Work Session and run ID. Within the turn, ChatGPT
+should continue calling tools without asking the user to say "continue" after
+every step. It must stop on a real blocker, the action/deadline budget, or
+platform interruption; a checkpoint is not a background AI job.
+
+### Architecture
+- DirectGoalStore: versioned Zod-validated state, per principal/session key,
+  bounded atomic replacements and action reservation before side effects.
+- DirectGoalController: owner-scoped isolated worktree; approved existing
+  editable and protected file manifests, expected SHA-256 patch, typed build
+  and test, explicit workflow evidence, checkpoint, pause and resume.
+- DirectFailure: bounded heuristic classifier, source vs environment vs
+  policy vs unknown; non-source failure is blocked, not automatic code repair.
+- Direct Goal Monitor: loopback Control Center read-only route /direct-goals
+  with token-protected /api/direct-goals; no raw source or logs.
+- MCP tools: work_direct_goal_start/status/edit/verify/checkpoint/pause/resume/complete.
+
+### Protocol
+1. Create an explicit Work Session and prepare its isolated Git worktree.
+2. Start with user-authorized objective, editable existing files, protected
+   test/build files and typed criteria. Choose maxActions and maxMinutes.
+3. Read the exact worktree files with fs_read. Use work_direct_goal_verify
+   to obtain a diagnostic. For source failures use work_direct_goal_edit
+   with exact one-match patch and current SHA-256. Re-verify.
+4. On success, complete only when all criteria have successful durable
+   workflow records against the current approved manifest. Review semantics
+   separately. Pause/checkpoint and resume using the original run identity.
+5. Never delegate or reset budgets without user authorization.
+
+### Safety and boundaries
+- No new file creation, arbitrary shell, hardware, deployment or Git push
+  through these tools. Existing owner-approved tools remain separate; they
+  are not automatically governed by this ledger.
+- Evidence covers only explicitly declared files and typed workflow status,
+  not the entire tree, external dependencies or semantic correctness.
+  Include all inputs and test/build definitions in the approved manifest.
+- Existing filesystem/path/policy and typed workflow checks still apply.
+  The service serializes its own calls, not external processes, and is not
+  a security sandbox. Use a dedicated worktree and avoid concurrent writers.
+- Interrupted pending actions require inspection and explicit acknowledgement;
+  they are never replayed automatically. The budget controls action starts,
+  not hard cancellation of an in-flight workflow. One authoritative runtime.
+- Source failure classification is heuristic; unknown failures block.
+  Existing Delegated Goal behavior is unchanged.
+- No native model-turn continuation or MCP sampling assumption. The MCP
+  sampling capability is client-dependent and not a guaranteed ChatGPT Web
+  feature.
+
+### Verification
+Build: npm run build
+Unit: node --import tsx --test tests/direct-goal.test.ts
+Windows integration: node scripts/smoke-direct-goal-mcp.mjs
+The integration uses disposable configuration, a Git worktree, real CMake,
+Ninja and GCC, real MCP stdio tools, a client-supplied exact patch, and
+immutable compile/run assertions. It never dispatches a worker. Override
+DIRECT_TEST_CMAKE, DIRECT_TEST_NINJA, DIRECT_TEST_CC with local executable
+paths if necessary. This is a wire-level acceptance test, not proof that
+ChatGPT can initiate a new model turn independently.
+
+### Design references (reviewed 2026-12-14)
+- OpenAI plugin MCP server: https://developers.openai.com/plugins/build/mcp-server
+- LangGraph synchronous checkpoints: https://docs.langchain.com/oss/javascript/langgraph/thinking-in-langgraph
+- MCP client capability negotiation: https://ts.sdk.modelcontextprotocol.io/capabilities
+No dependencies or source copied from these projects.
+
+### Toolchain discovery (Windows build preview, 2026-12-15)
+
+CMake, Make and PlatformIO build adapters use a dedicated bounded resolver.
+Selection precedence: explicit absolute owner executable override, absolute PATH
+entries, then documented standard install roots. CMake and Ninja inspect
+Program Files, Espressif tools/<tool>/<version> and the user's .espressif
+tools directories; PlatformIO checks the owner's .platformio/penv launcher.
+GCC and Ninja can be discovered for diagnostics, but existing configured CMake
+projects retain their selected compiler and generator; no automatic compiler
+switch or configuration is performed. Keil and ESP-IDF retain their existing
+provider-specific discovery. Multiple executable versions in one versioned root
+are rejected until the owner selects a path. No global PATH changes, package
+installation, hardware actions or arbitrary project-directory searches occur.
+
+Owner startup environment overrides (absolute executable paths):
+RWMCP_CMAKE_EXECUTABLE, RWMCP_NINJA_EXECUTABLE, RWMCP_GCC_EXECUTABLE,
+RWMCP_MAKE_EXECUTABLE, RWMCP_PLATFORMIO_EXECUTABLE.
+Missing/invalid overrides fail rather than silently falling back. The resolver
+does not change owner policy or grant new permissions. Known roots are not a
+security sandbox; executable trust remains the owner's responsibility.
+
+For a PATH-independent test on Windows, set DIRECT_TEST_NO_TOOL_PATH=1 for
+the smoke process only, then run node scripts/smoke-direct-goal-mcp.mjs.
+The test explicitly configures its temporary CMake cache with absolute compiler
+and generator paths, then calls Direct Goal verification through MCP with the
+tool directories excluded from the child PATH. The fixture does not run
+PlatformIO builds or mutate shared package caches.
+
+### Cross-platform and Node project verification (2026-12-15)
+
+The same Direct Goal protocol can verify CMake/GNU Make projects and existing
+Node.js package build/test scripts. For Node projects select `node.build` and
+`node.test`, and list `package.json` and `package-lock.json` as protected
+files. Include test files and all relevant configuration in the protected
+manifest as well. The adapter requires the exact caller-owned worktree,
+accepts no arbitrary arguments, resolves npm's JS CLI from the running Node
+installation (or an owner-selected absolute RWMCP_NPM_CLI path), and invokes
+only the existing selected script. npm pre/post lifecycle scripts are disabled;
+no dependency installation is performed. The child PATH includes the running
+Node directory, without mutating global PATH. Project scripts are executable
+code, not a security sandbox: only run owner-approved repositories.
+
+Repeated source failures for the same criterion and unchanged manifest block
+the run; explicit resume with a revised repair plan is required. Portable
+manifest paths reject Windows device names, control characters, prototype
+keys and non-NFC aliases. Existing valid V1 state remains readable. A previous
+runtime that predates node.build/node.test cannot resume goals containing
+these new criteria; preserve their state when rolling back.
+
+Smoke: `DIRECT_TEST_BUILD_PROVIDER=node` tests real npm build/test scripts,
+a deliberately failed immutable assertion, client patch, re-verification and
+two durable criteria. Default compiler smoke uses CMake/Ninja on Windows
+and GNU Make/GCC on Linux. Neither dispatches an AI worker. CI has dedicated
+Windows/Ubuntu matrix coverage. A successful smoke is not a live deployment
+or proof of independent model-turn continuation.

@@ -68,7 +68,7 @@ try {
   manifest.version=version;
   await fs.writeFile(path.join(output,'package.json'),JSON.stringify(manifest,null,2)+'\n');
   await fs.mkdir(path.join(output,'docs'),{recursive:true});
-  await fs.copyFile(path.join(source,'docs','autonomous-goal-loop.md'),path.join(output,'docs','autonomous-goal-loop.md'));
+  await fs.copyFile(path.join(source,'docs','MULTI_AGENT.md'),path.join(output,'docs','MULTI_AGENT.md'));
   await fs.copyFile(path.join(source,'scripts','smoke-goal-mcp.mjs'),path.join(output,'scripts','smoke-goal-mcp.mjs'));
   await fs.copyFile(path.join(source,'plugins','remote-workstation','skills','workstation-operator','SKILL.md'),path.join(output,'plugins','remote-workstation','skills','workstation-operator','SKILL.md'));
   const patched={};

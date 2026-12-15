@@ -1,4 +1,5 @@
 import type { DirectState } from './direct-goal-store.js';
+import { dependenciesSatisfied } from './direct-goal-graph.js';
 
 export type ContinuationDisposition =
   'verify' | 'repair' | 'complete' | 'hold' | 'stop';
@@ -8,6 +9,7 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
   const pending = state.actions.some(action => action.status === 'pending');
   const missingCriteria = state.spec.criteria.filter(c =>
     !state.evidence.some(e => e.criterionId === c.id)).map(c => c.id);
+  const readyCriteria=state.spec.criteria.filter(c=>missingCriteria.includes(c.id)&&dependenciesSatisfied(c,state.evidence)).map(c=>c.id);
   const last = [...state.actions].reverse().find(a => a.kind !== 'checkpoint');
   const leaseActive=Boolean(state.turnLease&&nowMs<Date.parse(state.turnLease.expiresAt));
   const leaseOwned=Boolean(leaseActive&&turnId&&state.turnLease?.holder===turnId);
@@ -36,14 +38,16 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
     nextTool = 'work_direct_goal_complete'; args = ref;
   } else if (last?.kind === 'verify' && last.status === 'failed' && last.failure === 'source') {
     disposition = 'repair'; reason = 'source-diagnostic-needs-chatgpt-review';
+  } else if (!readyCriteria.length) {
+    disposition = 'hold'; reason = 'no-ready-criterion';
   } else {
     disposition = 'verify'; reason = 'unverified-criterion';
-    nextTool = 'work_direct_goal_verify'; args = { ...ref, criterionId: missingCriteria[0] };
+    nextTool = 'work_direct_goal_verify'; args = { ...ref, criterionId: readyCriteria[0] };
   }
   const actionable = disposition === 'verify' || disposition === 'repair' || disposition === 'complete';
   return {
     version: 1 as const, disposition, reason, actionable, remainingActions,
-    deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria,
+    deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria, readyCriteria,
     nextTool, args,
     lease:{required:Boolean(state.spec.leaseRequired),active:leaseActive,owned:leaseOwned,
       expiresAt:state.turnLease?.expiresAt??null},

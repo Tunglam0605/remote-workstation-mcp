@@ -4,6 +4,7 @@ import path from 'node:path';
 import { DirectGoalStore, directSpec, type DirectState, type DirectSpec, type DirectAction } from './direct-goal-store.js';
 import { classifyDirectFailure } from './direct-goal-failure.js';
 import { describeDirectContinuation } from './direct-goal-continuation.js';
+import { dependenciesSatisfied, dependentClosure } from './direct-goal-graph.js';
 import { assertToolScope } from './security/request-principal.js';
 import type { WorkSessionStore } from './work-session.js';
 import type { WorktreeManager } from './worktree-manager.js';
@@ -104,8 +105,28 @@ export class DirectGoalController {
     const session=await this.sessions.inspect(sessionId,true);
     const s=await this.store.get(session.principalId,sessionId);
     if(!s)return {run:null,executionMode:'chatgpt-direct',note:'No direct goal in this session.'};
-    const inFlight=this.active.has(JSON.stringify([session.principalId,sessionId]));
-    return {run:s,executionMode:'chatgpt-direct',continuation:describeDirectContinuation(s,inFlight,Date.now(),turnId),
+    const key=JSON.stringify([session.principalId,sessionId]);
+    const inFlight=this.active.has(key);
+    let continuation=describeDirectContinuation(s,inFlight,Date.now(),turnId);
+    let evidenceFreshness:'not-checked'|'current'|'stale'|'unavailable'='not-checked';
+    // Status is read-only: report current readiness without silently changing durable evidence.
+    if(s.state==='active'&&!inFlight&&!s.actions.some(a=>a.status==='pending')&&s.evidence.length){
+      try{
+        const i=await this.identity(sessionId);
+        this.check(s,i,s.runId);
+        const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
+        const latest=await this.store.get(session.principalId,sessionId);
+        if(!latest||latest.revision!==s.revision||this.active.has(key))throw new Error('DIRECT_GOAL_STATUS_RACE');
+        const evidence=s.evidence.filter(e=>e.snapshot===snapshot.hash);
+        evidenceFreshness=evidence.length===s.evidence.length?'current':'stale';
+        continuation=describeDirectContinuation({...s,evidence},false,Date.now(),turnId);
+      }catch{
+        evidenceFreshness='unavailable';
+        continuation={...continuation,disposition:'hold',reason:'evidence-revalidation-unavailable',actionable:false,nextTool:null,args:null,
+          instruction:'Inspect current worktree and protected files; re-read status before any mutation.'};
+      }
+    }
+    return {run:s,executionMode:'chatgpt-direct',continuation,evidenceFreshness,
       interrupted:s.actions.some(a=>a.status==='pending')&&!this.active.has(JSON.stringify([session.principalId,sessionId])),
       deadlineReached:Date.now()>=Date.parse(s.deadlineAt),remainingActions:s.spec.maxActions-s.actions.length,
       note:'ChatGPT is the sole planner. No autonomous model invocation; continue in this turn or explicitly resume in a later turn.'};
@@ -139,6 +160,8 @@ export class DirectGoalController {
       const {s,actionId}=await this.reserve(i,ref,'edit',file,v=>{
         if(!v.spec.editableFiles.includes(file))throw new Error('DIRECT_GOAL_EDIT_NOT_APPROVED');
         if(!/^[a-f0-9]{64}$/.test(expectedSha256)||!find||find===replace)throw new Error('DIRECT_GOAL_INVALID_EDIT');
+        // Invalidate before side effects so a crash cannot retain old acceptance.
+        v.evidence=[];
       });
       try{
         await this.snapshot(i,s.spec,s.protectedHashes);
@@ -159,12 +182,21 @@ export class DirectGoalController {
     assertToolScope('engineering_workflow_run');
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>{
+      // Kiểm tra bằng chứng trên source hiện tại trước khi chạy build.
+      const current=this.check(await this.store.get(i.principalId,i.sessionId),i,ref.runId);
+      this.assertRevision(current,ref);this.assertLease(current,ref);this.usable(current);
+      const criterion=current.spec.criteria.find(c=>c.id===criterionId);
+      if(!criterion)throw new Error('DIRECT_GOAL_CRITERION_UNKNOWN');
+      const initial=await this.snapshot(i,current.spec,current.protectedHashes);
       const {s,actionId}=await this.reserve(i,ref,'verify',criterionId,v=>{
-        if(!v.spec.criteria.some(c=>c.id===criterionId))throw new Error('DIRECT_GOAL_CRITERION_UNKNOWN');
+        if(!dependenciesSatisfied(criterion,v.evidence,initial.hash))
+          throw new Error('DIRECT_GOAL_DEPENDENCY_UNVERIFIED: '+criterionId);
+        const invalid=dependentClosure(v.spec.criteria,criterionId);
+        v.evidence=v.evidence.filter(e=>!invalid.has(e.criterionId)&&e.snapshot===initial.hash);
       });
-      const criterion=s.spec.criteria.find(c=>c.id===criterionId)!;
       try{
         const before=await this.snapshot(i,s.spec,s.protectedHashes);
+        if(before.hash!==initial.hash)throw new Error('DIRECT_GOAL_SNAPSHOT_CHANGED_BEFORE_VERIFY');
         const out=await this.workflows.run(i.workspace,i.worktreePath,criterion.workflow,
           criterion.platformioEnvironment?{platformioEnvironment:criterion.platformioEnvironment}:{});
         const after=await this.snapshot(i,s.spec,s.protectedHashes);
@@ -178,7 +210,9 @@ export class DirectGoalController {
         const failure=ok?undefined:before.hash!==after.hash?'unknown':classifyDirectFailure(out.steps??out);
         const detail=ok?'Typed workflow succeeded; approved manifest unchanged.':concise(JSON.stringify(out.steps??out.status));
         return await this.finish(i,ref,actionId,{status:ok?'succeeded':'failed',detail,workflowRunId:id,snapshot:after.hash,...(failure?{failure}:{})},v=>{
-          v.evidence=v.evidence.filter(e=>e.criterionId!==criterionId&&e.snapshot===after.hash);
+          // Hủy bằng chứng phụ thuộc khi kiểm thử lại tiêu chí tiền nhiệm.
+          const invalid=dependentClosure(v.spec.criteria,criterionId);
+          v.evidence=v.evidence.filter(e=>!invalid.has(e.criterionId)&&e.snapshot===after.hash);
           if(ok){v.evidence.push({criterionId,workflowRunId:id,snapshot:after.hash,actionId});v.nextAction='Verify remaining criteria or complete the goal.';}
           else if(failure==='source'){
             // Dừng vòng lặp khi cùng tiêu chí thất bại trên cùng snapshot đã nghiệm thu.

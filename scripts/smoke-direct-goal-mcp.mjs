@@ -55,7 +55,7 @@ if(process.argv[2]==='--child'){
       await fs.writeFile(path.join(repo,'package.json'),JSON.stringify({name:'direct-node-fixture',version:'1.0.0',scripts:{build:'node --check src/limit.mjs',test:'node src/acceptance.mjs',pretest:'node -e "process.exit(9)"'}}));
       await fs.writeFile(path.join(repo,'package-lock.json'),JSON.stringify({name:'direct-node-fixture',version:'1.0.0',lockfileVersion:3,packages:{'':{name:'direct-node-fixture',version:'1.0.0'}}}));
       protectedFiles=[testFile,'package.json','package-lock.json'];
-      criteria=[{id:'compile-test',description:'Run immutable Node assertions',workflow:'node.test'},{id:'build',description:'Check source syntax',workflow:'node.build'}];
+      criteria=[{id:'build',description:'Check source syntax after regression gate',workflow:'node.build',dependsOn:['compile-test']},{id:'compile-test',description:'Run immutable Node assertions',workflow:'node.test'}];
     }else{
     bad='#pragma once\n#define CLAMP_VALUE(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (lo) : (v)))\n';
     good=bad.replace('> (hi) ? (lo)','> (hi) ? (hi)');
@@ -150,6 +150,10 @@ if(process.argv[2]==='--child'){
     assert.equal(start.continuation.trigger.serverStartsModelTurn,false);
     assert.equal(start.continuation.nextTool,'work_direct_goal_verify');
     await assert.rejects(tool('work_direct_goal_complete',{...ref,expectedRevision:start.revision}),/ACCEPTANCE_MISSING/);
+    if(provider==='node'){
+      assert.equal(start.continuation.args.criterionId,'compile-test');
+      await assert.rejects(tool('work_direct_goal_verify',{...ref,expectedRevision:start.revision,criterionId:'build'}),/DEPENDENCY_UNVERIFIED/);
+    }
     const failed=await tool(start.continuation.nextTool,start.continuation.args);
     assert.equal(failed.state,'active',JSON.stringify(failed.actions.at(-1)));assert.equal(failed.actions.at(-1).failure,'source');
     assert.equal(failed.continuation.disposition,'repair');
@@ -182,7 +186,7 @@ if(process.argv[2]==='--child'){
     const edited=await tool('work_direct_goal_edit',{...ref,expectedRevision:resumed.revision,file:editableFile,find:provider==='node'?'value>high?low':'> (hi) ? (lo)',replace:provider==='node'?'value>high?high':'> (hi) ? (hi)',expectedSha256:read.sha256});
     assert.equal(edited.actions.at(-1).status,'succeeded',JSON.stringify(edited.actions.at(-1)));
     let passed=edited;
-    for(const c of criteria){
+    for(const c of (provider==='node'?[criteria[1],criteria[0]]:criteria)){
       assert.equal(passed.continuation.nextTool,'work_direct_goal_verify');
       assert.equal(passed.continuation.args.criterionId,c.id);
       passed=await tool(passed.continuation.nextTool,passed.continuation.args);
@@ -199,7 +203,7 @@ if(process.argv[2]==='--child'){
     assert.equal(await fs.readFile(path.join(wtAbs,editableFile),'utf8'),good);
     assert.equal(await fs.readFile(path.join(repo,editableFile),'utf8'),bad);
     assert.equal((provider==='node'?exec(process.execPath,[path.join(wtAbs,testFile)],wtAbs):exec(path.join(wtAbs,'build',binary),[],wtAbs)).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,restartHandoffVerified:leased,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,restartHandoffVerified:leased,dependencyGraphVerified:provider==='node',realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

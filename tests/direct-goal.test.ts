@@ -5,12 +5,12 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { DirectGoalController } from '../src/direct-goal-controller.js';
-import { DirectGoalStore, directSpec } from '../src/direct-goal-store.js';
+import { DirectGoalStore, directSpec, type DirectSpec } from '../src/direct-goal-store.js';
 import { classifyDirectFailure } from '../src/direct-goal-failure.js';
 import { requiredScopeForTool } from '../src/security/request-principal.js';
 
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
-async function fixture(t:test.TestContext,leaseRequired?:true){
+async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}]){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'direct-goal-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const repo=path.join(root,'repo'),wt=path.join(root,'wt');
@@ -31,7 +31,9 @@ async function fixture(t:test.TestContext,leaseRequired?:true){
       const next=current.replace(find,replace);await fs.writeFile(f,next);return {replacements:n,sha256:sha(next)};
     }
   };
+  let workflowHook:()=>Promise<void>=async()=>{};
   const workflows={run:async(w:string,p:string,workflow:string)=>{
+    await workflowHook();
     const start=new Date().toISOString();
     const good=(await fs.readFile(path.join(wt,'source.c'),'utf8'))==='good';
     const id=randomUUID(),status=good?'succeeded':'failed';
@@ -40,9 +42,9 @@ async function fixture(t:test.TestContext,leaseRequired?:true){
   }};
   const runs={get:async(id:string)=>{const r=records.get(id);if(!r)throw new Error('missing');return r;}};
   const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs);
-  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria:[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:5,leaseRequired});
+  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria,maxActions:8,maxMinutes:5,leaseRequired});
   const start=await goal.start(sessionId,spec);
-  return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;}};
+  return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;},setWorkflowHook:(hook:()=>Promise<void>)=>{workflowHook=hook;}};
 }
 
 test('direct loop records real action boundaries, source failure, exact edit and evidence-gated completion',async t=>{
@@ -209,4 +211,86 @@ test('expired lease cannot replay a pending action; new turn must explicitly rec
   assert.equal(reconciled.actions[0]?.status,'uncertain');assert.equal(reconciled.turnLease?.holder,b);
   assert.equal(await fs.readFile(path.join(f.wt,'source.c'),'utf8'),'bad');
   assert.equal(reconciled.deadlineAt,start.deadlineAt);
+});
+test('DAG rejects cycles, duplicate dependencies and unknown prerequisites',()=>{
+  const base={objective:'Graph',editableFiles:['source.c'],protectedFiles:['test.c']};
+  const a={id:'a',description:'a',workflow:'firmware.build'};
+  const b={id:'b',description:'b',workflow:'firmware.build'};
+  for(const criteria of [
+    [{...a,dependsOn:['a']}],
+    [{...a,dependsOn:['b']},{...b,dependsOn:['a']}],
+    [{...a,dependsOn:['absent']}],
+    [{...a,dependsOn:['b','b']},b]
+  ])assert.equal(directSpec.safeParse({...base,criteria}).success,false);
+  assert.equal(directSpec.safeParse({...base,criteria:[{...a,dependsOn:['b']},b]}).success,true);
+});
+
+test('DAG selects ready prerequisite and invalidates downstream evidence on re-verification',async t=>{
+  const criteria=[
+    {id:'deploy-check',description:'Final check',workflow:'firmware.build',dependsOn:['test']},
+    {id:'test',description:'Test',workflow:'firmware.build',dependsOn:['build']},
+    {id:'build',description:'Build',workflow:'firmware.build'}
+  ] as const;
+  const f=await fixture(t,undefined,criteria.map(c=>({...c,dependsOn:'dependsOn' in c?[...c.dependsOn]:undefined})));
+  assert.equal((await f.goal.status(f.ref.sessionId)).continuation?.args?.criterionId,'build');
+  await assert.rejects(f.goal.verify(f.ref,'test'),/DEPENDENCY_UNVERIFIED/);
+  assert.equal((await f.goal.status(f.ref.sessionId)).run?.actions.length,0);
+  assert.equal(f.records.size,0);
+  await f.goal.edit(f.ref,'source.c','bad','good',sha('bad'));
+  await f.goal.verify(f.ref,'build');
+  assert.equal((await f.goal.status(f.ref.sessionId)).continuation?.args?.criterionId,'test');
+  await f.goal.verify(f.ref,'test');
+  await f.goal.verify(f.ref,'deploy-check');
+  const again=await f.goal.verify(f.ref,'build');
+  assert.deepEqual(again.evidence.map(e=>e.criterionId),['build']);
+  await assert.rejects(f.goal.complete(f.ref),/ACCEPTANCE_MISSING/);
+  await f.goal.verify(f.ref,'test');
+  await f.goal.verify(f.ref,'deploy-check');
+  assert.equal((await f.goal.complete(f.ref)).state,'completed');
+});
+
+test('DAG refuses stale prerequisite before consuming an action or invoking workflow',async t=>{
+  const f=await fixture(t,undefined,[
+    {id:'build',description:'Build',workflow:'firmware.build'},
+    {id:'test',description:'Test',workflow:'firmware.build',dependsOn:['build']}
+  ]);
+  await f.goal.edit(f.ref,'source.c','bad','good',sha('bad'));
+  await f.goal.verify(f.ref,'build');
+  await fs.writeFile(path.join(f.wt,'source.c'),'changed outside the goal');
+  const status=await f.goal.status(f.ref.sessionId);
+  assert.equal(status.evidenceFreshness,'stale');
+  assert.equal(status.continuation?.args?.criterionId,'build');
+  const before=status.run!;
+  await assert.rejects(f.goal.verify(f.ref,'test'),/DEPENDENCY_UNVERIFIED/);
+  const after=(await f.goal.status(f.ref.sessionId)).run!;
+  assert.equal(before.actions.length,after.actions.length);
+  assert.equal(f.records.size,1);
+  const resumed=await f.goal.resume(f.ref);
+  assert.equal(resumed.evidence.length,0);
+  assert.equal((await f.goal.status(f.ref.sessionId)).continuation?.args?.criterionId,'build');
+});
+
+test('prerequisite reservation invalidates dependent evidence before workflow side effects',async t=>{
+  const f=await fixture(t,undefined,[
+    {id:'build',description:'Build',workflow:'firmware.build'},
+    {id:'test',description:'Test',workflow:'firmware.build',dependsOn:['build']}
+  ]);
+  await f.goal.edit(f.ref,'source.c','bad','good',sha('bad'));
+  await f.goal.verify(f.ref,'build');
+  await f.goal.verify(f.ref,'test');
+  let entered!:()=>void, release!:()=>void;
+  const started=new Promise<void>(r=>{entered=r;});
+  const gate=new Promise<void>(r=>{release=r;});
+  f.setWorkflowHook(async()=>{entered();await gate;});
+  const verification=f.goal.verify(f.ref,'build');
+  await started;
+  try{
+    const pending=await f.goal.status(f.ref.sessionId);
+    assert.equal(pending.run?.actions.at(-1)?.status,'pending');
+    assert.equal(pending.run?.evidence.length,0);
+    assert.equal(pending.continuation?.disposition,'hold');
+    await assert.rejects(f.goal.complete(f.ref),/ACTION_ACTIVE/);
+  }finally{release();}
+  const result=await verification;
+  assert.deepEqual(result.evidence.map(e=>e.criterionId),['build']);
 });

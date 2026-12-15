@@ -18,7 +18,7 @@ export function registerDirectGoalTools(server:McpServer,ctx:AppContext){
     inputSchema:z.object({sessionId:z.uuid(),spec:directSpec}),annotations:mutation
   },({sessionId,spec})=>call('work_direct_goal_start',sessionId,()=>ctx.directGoal.start(sessionId,spec)));
   server.registerTool('work_direct_goal_status',{
-    description:'Read direct goal checkpoint, actions, evidence, next step, and remaining budget. Inspect continuation.disposition and revision. Continue actionable work within the current turn; later clients must re-read status and pass expectedRevision. This never starts another model turn.',
+    description:'Read direct goal checkpoint, actions, evidence, next step, and remaining budget. Inspect continuation.disposition, readyCriteria, evidenceFreshness and revision. Continue actionable work within the current turn; later clients must re-read status and pass expectedRevision. This never starts another model turn.',
     inputSchema:z.object({sessionId:z.uuid(),turnId:z.uuid().optional()}),annotations:{readOnlyHint:true,idempotentHint:true,openWorldHint:false}
   },({sessionId,turnId})=>call('work_direct_goal_status',sessionId,()=>ctx.directGoal.status(sessionId,turnId),turnId));
   server.registerTool('work_direct_goal_edit',{

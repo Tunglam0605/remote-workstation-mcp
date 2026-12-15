@@ -532,3 +532,20 @@ lock for multiple independent server processes or a restriction on raw shell.
 Older runtime schemas cannot read lease-enabled records, so keep their state
 separate during rollback. DIRECT_TEST_TURN_LEASE=1 exercises the optional lease
 over actual MCP tool calls in the compiler/Node smoke.
+### Verification dependency graph
+
+A Direct Goal criterion may declare dependsOn (up to 15 other criterion IDs,
+with at most 16 criteria total). Unknown, duplicate and cyclic edges are
+rejected at start and on state load. The approved graph remains immutable.
+Continuation selects a ready criterion rather than blindly using list order.
+Before executing a dependent workflow, its prerequisites must have durable
+successful evidence for the current protected/editable manifest. Re-running a
+prerequisite invalidates its transitive downstream evidence even on success.
+A successful result cannot precede its prerequisite's action in durable state.
+Status revalidates recorded evidence while idle and exposes evidenceFreshness;
+its readyCriteria and next action reflect that read-only observation. A later
+action still checks the manifest and revision. External changes may occur
+after status; this is not an operating-system snapshot or sandbox. Old
+independent criteria remain compatible, but older runtime schemas cannot read
+records containing dependsOn. This is a bounded verification DAG, not an
+arbitrary task planner or autonomous model scheduler.

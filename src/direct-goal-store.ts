@@ -4,6 +4,7 @@ import path from 'node:path';
 import * as z from 'zod/v4';
 import { atomicRenameWithRetry } from './task-attempt-store.js';
 import { setupConfigDir } from './setup/settings.js';
+import { graphError, validEvidenceOrder } from './direct-goal-graph.js';
 
 export const directWorkflow = z.enum(['firmware.build', 'platformio.build', 'ros2.build', 'ros2.test', 'node.build', 'node.test']);
 export const directFile = z.string().min(1).max(512).refine(v =>
@@ -16,6 +17,7 @@ export const directFile = z.string().min(1).max(512).refine(v =>
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const directCriterion = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/), description: z.string().min(1).max(512),
+  dependsOn: z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)).max(15).optional(),
   workflow: directWorkflow, platformioEnvironment: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/).optional()
 }).strict();
 export const directSpec = z.object({
@@ -30,6 +32,8 @@ export const directSpec = z.object({
   const files = [...v.editableFiles, ...v.protectedFiles].map(p => p.toLowerCase());
   if (new Set(files).size !== files.length || new Set(v.criteria.map(c => c.id)).size !== v.criteria.length)
     ctx.addIssue({code:'custom', message:'Duplicate file or criterion.'});
+  const dependencyError=graphError(v.criteria);
+  if(dependencyError)ctx.addIssue({code:'custom',message:dependencyError});
   if(v.criteria.some(c=>c.workflow.startsWith('node.')) &&
      !['package.json','package-lock.json'].every(f=>v.protectedFiles.includes(f)))
     ctx.addIssue({code:'custom',message:'Node criteria require immutable package.json and package-lock.json.'});
@@ -62,6 +66,7 @@ export const directState = z.object({
      new Set(v.actions.map(a=>a.id)).size!==v.actions.length ||
      new Set(v.evidence.map(e=>e.criterionId)).size!==v.evidence.length ||
      v.spec.protectedFiles.some(f=>!v.protectedHashes[f]) ||
+     !validEvidenceOrder(v.spec.criteria,v.evidence,v.actions.map(a=>a.id)) ||
      v.evidence.some(e=>!v.spec.criteria.some(c=>c.id===e.criterionId) ||
        !v.actions.some(a=>a.id===e.actionId&&a.kind==='verify'&&a.target===e.criterionId&&a.status==='succeeded'&&a.workflowRunId===e.workflowRunId&&a.snapshot===e.snapshot)))
     ctx.addIssue({code:'custom',message:'Invalid direct goal state invariants.'});

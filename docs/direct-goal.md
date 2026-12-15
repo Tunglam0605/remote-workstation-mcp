@@ -99,3 +99,31 @@ The test explicitly configures its temporary CMake cache with absolute compiler
 and generator paths, then calls Direct Goal verification through MCP with the
 tool directories excluded from the child PATH. The fixture does not run
 PlatformIO builds or mutate shared package caches.
+
+## Cross-platform and Node project verification (2026-12-15)
+
+The same Direct Goal protocol can verify CMake/GNU Make projects and existing
+Node.js package build/test scripts. For Node projects select `node.build` and
+`node.test`, and list `package.json` and `package-lock.json` as protected
+files. Include test files and all relevant configuration in the protected
+manifest as well. The adapter requires the exact caller-owned worktree,
+accepts no arbitrary arguments, resolves npm's JS CLI from the running Node
+installation (or an owner-selected absolute RWMCP_NPM_CLI path), and invokes
+only the existing selected script. npm pre/post lifecycle scripts are disabled;
+no dependency installation is performed. The child PATH includes the running
+Node directory, without mutating global PATH. Project scripts are executable
+code, not a security sandbox: only run owner-approved repositories.
+
+Repeated source failures for the same criterion and unchanged manifest block
+the run; explicit resume with a revised repair plan is required. Portable
+manifest paths reject Windows device names, control characters, prototype
+keys and non-NFC aliases. Existing valid V1 state remains readable. A previous
+runtime that predates node.build/node.test cannot resume goals containing
+these new criteria; preserve their state when rolling back.
+
+Smoke: `DIRECT_TEST_BUILD_PROVIDER=node` tests real npm build/test scripts,
+a deliberately failed immutable assertion, client patch, re-verification and
+two durable criteria. Default compiler smoke uses CMake/Ninja on Windows
+and GNU Make/GCC on Linux. Neither dispatches an AI worker. CI has dedicated
+Windows/Ubuntu matrix coverage. A successful smoke is not a live deployment
+or proof of independent model-turn continuation.

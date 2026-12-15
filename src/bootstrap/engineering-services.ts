@@ -1,4 +1,6 @@
 import { ProjectBundleAdapter } from '../adapters/engineering/project-bundle.js';
+import { NodeProjectWorkflow } from '../adapters/engineering/node-project-workflow.js';
+import type { WorktreeManager } from '../worktree-manager.js';
 import { ArtifactIntegrityAdapter } from '../adapters/engineering/artifact-integrity.js';
 import { ArtifactTransferAdapter } from '../adapters/engineering/artifact-transfer.js';
 import type { EngineeringCommandRunner } from '../adapters/engineering/command-runner.js';
@@ -40,6 +42,7 @@ export interface EngineeringServicesDependencies {
   multiNodeAuthorization: MultiNodeAuthorization;
   resources: EngineeringResourceManager;
   runner: EngineeringCommandRunner;
+  worktreeManager: WorktreeManager;
 }
 
 export function createEngineeringServices(deps: EngineeringServicesDependencies) {
@@ -97,6 +100,7 @@ export function createEngineeringServices(deps: EngineeringServicesDependencies)
   );
 
   for (const contribution of new ProjectBundleAdapter(policy, paths).contributions()) workflows.registerContribution(contribution);
+  for (const contribution of new NodeProjectWorkflow(policy, paths, deps.worktreeManager, runner).contributions()) workflows.registerContribution(contribution);
 
   return {
     resources,

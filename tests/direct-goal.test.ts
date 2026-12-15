@@ -123,3 +123,18 @@ test('scope checks reject read-only principal for edit and verify before side ef
   });
   assert.equal((await f.goal.status(f.ref.sessionId)).run?.actions.length,0);
 });
+
+test('repeating an unchanged failing source snapshot blocks instead of looping',async t=>{
+  const f=await fixture(t);
+  assert.equal((await f.goal.verify(f.ref,'build')).state,'active');
+  const s=await f.goal.verify(f.ref,'build');
+  assert.equal(s.state,'blocked');assert.match(s.reason??'',/NO_PROGRESS/);
+  assert.equal(s.actions.length,2);
+  await assert.rejects(f.goal.verify(f.ref,'build'),/NOT_ACTIVE/);
+});
+
+test('reject portable path aliases, control characters and prototype keys',()=>{
+  const base={objective:'x',protectedFiles:['test.c'],criteria:[{id:'b',description:'test',workflow:'firmware.build'}]};
+  for(const file of ['aux.txt','dir/CON','dir/LPT1.h','dir/<x>','dir/constructor','dir/abc\n.c','dir/e\u0301.c'])
+    assert.equal(directSpec.safeParse({...base,editableFiles:[file]}).success,false,file);
+});

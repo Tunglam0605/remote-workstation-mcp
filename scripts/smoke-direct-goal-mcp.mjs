@@ -24,7 +24,7 @@ if(process.argv[2]==='--child'){
   const windows=process.platform==='win32';
   const {resolveBuildTool}=await load('adapters/engineering/build-toolchain.js');
   const provider=process.env.DIRECT_TEST_BUILD_PROVIDER??(windows?'cmake':'make');
-  assert.ok(['cmake','make'].includes(provider),'Unsupported smoke build provider');
+  assert.ok(['cmake','make','node'].includes(provider),'Unsupported smoke build provider');
   const resolveTool=async (name,override)=>{
     const executable=override??(await resolveBuildTool(name))?.path;
     assert.ok(executable && path.isAbsolute(executable),'Missing '+name+'; install or select an existing absolute path');
@@ -34,7 +34,7 @@ if(process.argv[2]==='--child'){
   const cmake=provider==='cmake'?await resolveTool('cmake',process.env.DIRECT_TEST_CMAKE):undefined;
   const ninja=provider==='cmake'?await resolveTool('ninja',process.env.DIRECT_TEST_NINJA):undefined;
   const make=provider==='make'?await resolveTool('make',process.env.DIRECT_TEST_MAKE):undefined;
-  const gcc=await resolveTool('gcc',process.env.DIRECT_TEST_CC);
+  const gcc=provider==='node'?undefined:await resolveTool('gcc',process.env.DIRECT_TEST_CC);
   const binary=windows?'goal_check.exe':'goal_check';
   const toolDirs=[cmake,ninja,make,gcc].filter(Boolean).map(p=>path.dirname(p));
   const exec=(exe,args,cwd)=>execFileSync(exe,args,{cwd,encoding:'utf8',windowsHide:true,timeout:30000,stdio:['ignore','pipe','pipe']});
@@ -43,9 +43,22 @@ if(process.argv[2]==='--child'){
     // Tools resolved before starting the isolated server; no installation.
     const workspace=path.join(root,'workspace'),repo=path.join(workspace,'fixture');
     await fs.mkdir(path.join(repo,'.rwmcp'),{recursive:true});await fs.mkdir(path.join(repo,'src'));await fs.mkdir(path.join(repo,'include'));
-    const bad='#pragma once\n#define CLAMP_VALUE(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (lo) : (v)))\n';
-    const good=bad.replace('> (hi) ? (lo)','> (hi) ? (hi)');
-    const tests='#include "limit.h"\n#include <stdio.h>\ntypedef char check_low[(CLAMP_VALUE(-1,0,100)==0)?1:-1];\ntypedef char check_mid[(CLAMP_VALUE(50,0,100)==50)?1:-1];\ntypedef char check_high[(CLAMP_VALUE(120,0,100)==100)?1:-1];\nint main(void) { if(CLAMP_VALUE(-1,0,100)!=0 || CLAMP_VALUE(50,0,100)!=50 || CLAMP_VALUE(120,0,100)!=100) return 1; puts("CLAMP_ASSERTIONS_3_PASS"); return 0; }\n';
+    let bad,good,tests,editableFile,protectedFiles,testFile,criteria;
+    if(provider==='node'){
+      editableFile='src/limit.mjs';testFile='src/acceptance.mjs';
+      bad='export const clamp=(value,low,high)=>value<low?low:(value>high?low:value);\n';
+      good=bad.replace('value>high?low','value>high?high');
+      tests='import assert from "node:assert/strict"; import {clamp} from "./limit.mjs"; assert.equal(clamp(-1,0,100),0); assert.equal(clamp(50,0,100),50); assert.equal(clamp(120,0,100),100); console.log("CLAMP_ASSERTIONS_3_PASS");\n';
+      await fs.writeFile(path.join(repo,editableFile),bad);
+      await fs.writeFile(path.join(repo,testFile),tests);
+      await fs.writeFile(path.join(repo,'package.json'),JSON.stringify({name:'direct-node-fixture',version:'1.0.0',scripts:{build:'node --check src/limit.mjs',test:'node src/acceptance.mjs',pretest:'node -e "process.exit(9)"'}}));
+      await fs.writeFile(path.join(repo,'package-lock.json'),JSON.stringify({name:'direct-node-fixture',version:'1.0.0',lockfileVersion:3,packages:{'':{name:'direct-node-fixture',version:'1.0.0'}}}));
+      protectedFiles=[testFile,'package.json','package-lock.json'];
+      criteria=[{id:'compile-test',description:'Run immutable Node assertions',workflow:'node.test'},{id:'build',description:'Check source syntax',workflow:'node.build'}];
+    }else{
+    bad='#pragma once\n#define CLAMP_VALUE(v, lo, hi) ((v) < (lo) ? (lo) : ((v) > (hi) ? (lo) : (v)))\n';
+    good=bad.replace('> (hi) ? (lo)','> (hi) ? (hi)');
+    tests='#include "limit.h"\n#include <stdio.h>\ntypedef char check_low[(CLAMP_VALUE(-1,0,100)==0)?1:-1];\ntypedef char check_mid[(CLAMP_VALUE(50,0,100)==50)?1:-1];\ntypedef char check_high[(CLAMP_VALUE(120,0,100)==100)?1:-1];\nint main(void) { if(CLAMP_VALUE(-1,0,100)!=0 || CLAMP_VALUE(50,0,100)!=50 || CLAMP_VALUE(120,0,100)!=100) return 1; puts("CLAMP_ASSERTIONS_3_PASS"); return 0; }\n';
     await fs.writeFile(path.join(repo,'include','limit.h'),bad);
     await fs.writeFile(path.join(repo,'src','acceptance.c'),tests);
     const buildFile=provider==='cmake'?'CMakeLists.txt':'Makefile';
@@ -59,6 +72,9 @@ if(process.argv[2]==='--child'){
     }
     await fs.writeFile(path.join(repo,'.gitignore'),'build/\n');
     await fs.writeFile(path.join(repo,'.rwmcp','project.yaml'),JSON.stringify({version:1,id:'direct-compiler-fixture',kind:'generic',firmware:{buildProvider:provider,buildDir:'build'}}));
+    editableFile='include/limit.h'; protectedFiles=['src/acceptance.c',buildFile,'.rwmcp/project.yaml']; testFile='src/acceptance.c';
+    criteria=[{id:'compile-test',description:'Compile and execute all three assertions',workflow:'firmware.build'}];
+    }
     exec('git',['init','-q'],repo);exec('git',['config','core.autocrlf','false'],repo);exec('git',['add','.'],repo);
     exec('git',['-c','user.name=Direct Goal Acceptance','-c','user.email=goal-test@localhost','commit','-qm','test: seed clamp source fault'],repo);
     const policy=path.join(root,'policy.yaml'),hosts=path.join(root,'hosts.yaml');
@@ -96,7 +112,7 @@ if(process.argv[2]==='--child'){
     const wt=await tool('work_session_worktree_prepare',{sessionId:session.id,workspace:'smoke',repoPath:'fixture'});
     const wtAbs=path.join(workspace,wt.worktreePath);
     if(provider==='cmake')exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
-    const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:['include/limit.h'],protectedFiles:['src/acceptance.c',buildFile,'.rwmcp/project.yaml'],criteria:[{id:'compile-test',description:'Compile and execute all three assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:3}});
+    const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:[editableFile],protectedFiles,criteria,maxActions:8,maxMinutes:3}});
     const ref={sessionId:session.id,runId:start.runId};
     await assert.rejects(tool('work_direct_goal_complete',ref),/ACCEPTANCE_MISSING/);
     const failed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
@@ -105,21 +121,25 @@ if(process.argv[2]==='--child'){
     await tool('work_direct_goal_pause',ref);
     const resumed=await tool('work_direct_goal_resume',ref);
     assert.equal(resumed.runId,start.runId);assert.equal(resumed.deadlineAt,start.deadlineAt);assert.equal(resumed.actions.length,2);
-    const read=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/include/limit.h'});
+    const read=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/'+editableFile});
     // This explicit patch is supplied by the client (ChatGPT-authored test), never a worker.
-    const edited=await tool('work_direct_goal_edit',{...ref,file:'include/limit.h',find:'> (hi) ? (lo)',replace:'> (hi) ? (hi)',expectedSha256:read.sha256});
+    const edited=await tool('work_direct_goal_edit',{...ref,file:editableFile,find:provider==='node'?'value>high?low':'> (hi) ? (lo)',replace:provider==='node'?'value>high?high':'> (hi) ? (hi)',expectedSha256:read.sha256});
     assert.equal(edited.actions.at(-1).status,'succeeded',JSON.stringify(edited.actions.at(-1)));
     const passed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
     assert.equal(passed.actions.at(-1).status,'succeeded',JSON.stringify(passed.actions.at(-1)));
+    for(const c of criteria.slice(1)){
+      const checked=await tool('work_direct_goal_verify',{...ref,criterionId:c.id});
+      assert.equal(checked.actions.at(-1).status,'succeeded',JSON.stringify(checked.actions.at(-1)));
+    }
     const done=await tool('work_direct_goal_complete',ref);
-    assert.equal(done.state,'completed');assert.equal(done.evidence.length,1);
+    assert.equal(done.state,'completed');assert.equal(done.evidence.length,criteria.length);
     const status=await tool('work_direct_goal_status',{sessionId:session.id});
     assert.equal(status.run.state,'completed');
-    assert.equal(await fs.readFile(path.join(wtAbs,'src','acceptance.c'),'utf8'),tests);
-    assert.equal(await fs.readFile(path.join(wtAbs,'include','limit.h'),'utf8'),good);
-    assert.equal(await fs.readFile(path.join(repo,'include','limit.h'),'utf8'),bad);
-    assert.equal(exec(path.join(wtAbs,'build',binary),[],wtAbs).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,realCompiler:true},null,2));
+    assert.equal(await fs.readFile(path.join(wtAbs,testFile),'utf8'),tests);
+    assert.equal(await fs.readFile(path.join(wtAbs,editableFile),'utf8'),good);
+    assert.equal(await fs.readFile(path.join(repo,editableFile),'utf8'),bad);
+    assert.equal((provider==='node'?exec(process.execPath,[path.join(wtAbs,testFile)],wtAbs):exec(path.join(wtAbs,'build',binary),[],wtAbs)).trim(),'CLAMP_ASSERTIONS_3_PASS');
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

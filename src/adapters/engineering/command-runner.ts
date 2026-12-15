@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import path from 'node:path';
 import type { EngineeringCommandResult } from '../../engineering/types.js';
 import { PolicyEngine } from '../../policy.js';
 import { buildSafeEnvironment } from '../../security/env-filter.js';
@@ -9,7 +10,7 @@ export class EngineeringCommandRunner {
 
   constructor(private readonly policy: PolicyEngine) {}
 
-  async run(program: string, args: string[], cwd: string, timeoutMs?: number): Promise<EngineeringCommandResult> {
+  async run(program: string, args: string[], cwd: string, timeoutMs?: number, options: { includeRuntimeNode?: boolean } = {}): Promise<EngineeringCommandResult> {
     this.policy.assertEngineeringExecute();
     const started = Date.now();
     const engineeringMax = this.policy.config.engineering?.maxCommandRuntimeMs ?? this.policy.config.process.maxRuntimeMs;
@@ -20,6 +21,9 @@ export class EngineeringCommandRunner {
       let stderr = '';
       let timedOut = false;
       let settled = false;
+      const environment = buildSafeEnvironment(this.policy.config.process.inheritEnv);
+      // Chỉ thêm Node đang chạy vào PATH của tiến trình con, không sửa môi trường hệ thống.
+      if (options.includeRuntimeNode) environment.PATH = [path.dirname(process.execPath), environment.PATH ?? ''].filter(Boolean).join(path.delimiter);
       let child;
       try {
         child = spawn(program, args, {
@@ -27,7 +31,7 @@ export class EngineeringCommandRunner {
           shell: false,
           windowsHide: true,
           detached: this.treeSupervisor.spawnDetached(),
-          env: buildSafeEnvironment(this.policy.config.process.inheritEnv)
+          env: environment
         });
       } catch (error) {
         reject(error);

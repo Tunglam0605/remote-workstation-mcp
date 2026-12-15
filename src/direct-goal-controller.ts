@@ -154,7 +154,14 @@ export class DirectGoalController {
         return await this.finish(i,ref,actionId,{status:ok?'succeeded':'failed',detail,workflowRunId:id,snapshot:after.hash,...(failure?{failure}:{})},v=>{
           v.evidence=v.evidence.filter(e=>e.criterionId!==criterionId&&e.snapshot===after.hash);
           if(ok){v.evidence.push({criterionId,workflowRunId:id,snapshot:after.hash,actionId});v.nextAction='Verify remaining criteria or complete the goal.';}
-          else if(failure==='source'){v.nextAction='ChatGPT: diagnose and edit approved source files, then verify again.';}
+          else if(failure==='source'){
+            // Dừng vòng lặp khi cùng tiêu chí thất bại trên cùng snapshot đã nghiệm thu.
+            const previous=v.actions.slice(0,-1).reverse().find(a=>a.kind==='verify'&&a.target===criterionId);
+            if(previous?.status==='failed'&&previous.failure==='source'&&previous.snapshot===after.hash){
+              v.state='blocked';v.reason='DIRECT_GOAL_NO_PROGRESS: unchanged source snapshot failed twice.';
+              v.nextAction='Review the diagnostic and explicitly resume with a new repair plan; do not blindly repeat verification.';
+            }else v.nextAction='ChatGPT: diagnose and edit approved source files, then verify again.';
+          }
           else {v.state='blocked';v.reason='Verification '+failure+' failure; do not automatically edit source.';v.nextAction='Inspect the diagnostic and resolve the blocker explicitly.';}
         });
       }catch(e){

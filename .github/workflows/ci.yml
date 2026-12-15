@@ -9,6 +9,29 @@ permissions:
   contents: read
 
 jobs:
+  direct-goal-acceptance:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: Direct Goal Node script acceptance
+        env:
+          DIRECT_TEST_BUILD_PROVIDER: node
+        run: node scripts/smoke-direct-goal-mcp.mjs
+      - name: Direct Goal compiler acceptance
+        if: runner.os == 'Linux'
+        run: node scripts/smoke-direct-goal-mcp.mjs
+
   build-test-ubuntu:
     runs-on: ubuntu-latest
     steps:

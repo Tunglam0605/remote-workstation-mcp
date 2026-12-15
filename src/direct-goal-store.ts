@@ -5,10 +5,13 @@ import * as z from 'zod/v4';
 import { atomicRenameWithRetry } from './task-attempt-store.js';
 import { setupConfigDir } from './setup/settings.js';
 
-export const directWorkflow = z.enum(['firmware.build', 'platformio.build', 'ros2.build', 'ros2.test']);
+export const directWorkflow = z.enum(['firmware.build', 'platformio.build', 'ros2.build', 'ros2.test', 'node.build', 'node.test']);
 export const directFile = z.string().min(1).max(512).refine(v =>
   !v.includes('\\') && !v.includes(':') && !v.includes('\0') &&
-  v.split('/').every(p => p.length > 0 && p !== '.' && p !== '..' && p.toLowerCase() !== '.git' && !/[. ]$/.test(p)),
+  v.split('/').every(p => p.length > 0 && p !== '.' && p !== '..' && p.toLowerCase() !== '.git' && p.normalize('NFC')===p &&
+    !/[. ]$/.test(p) && !/[<>:"|?*\x00-\x1f]/.test(p) &&
+    !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(p) &&
+    !['__proto__','constructor','prototype'].includes(p.toLowerCase())),
   'Use a normalized worktree-relative file path, excluding Git metadata.');
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const directCriterion = z.object({
@@ -26,6 +29,9 @@ export const directSpec = z.object({
   const files = [...v.editableFiles, ...v.protectedFiles].map(p => p.toLowerCase());
   if (new Set(files).size !== files.length || new Set(v.criteria.map(c => c.id)).size !== v.criteria.length)
     ctx.addIssue({code:'custom', message:'Duplicate file or criterion.'});
+  if(v.criteria.some(c=>c.workflow.startsWith('node.')) &&
+     !['package.json','package-lock.json'].every(f=>v.protectedFiles.includes(f)))
+    ctx.addIssue({code:'custom',message:'Node criteria require immutable package.json and package-lock.json.'});
 });
 export type DirectSpec = z.infer<typeof directSpec>;
 const action = z.object({

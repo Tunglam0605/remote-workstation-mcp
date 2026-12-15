@@ -168,6 +168,7 @@ export async function createContext() {
     controlPlaneRelay,
     multiNodeAuthorization,
     resources: engineeringResources,
+    worktreeManager,
     runner: engineeringRunner
   });
   const web = createWebServices(setupSettings);

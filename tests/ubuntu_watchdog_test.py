@@ -1,5 +1,6 @@
 """Portable regression coverage for the Ubuntu watchdog; no services restarted."""
 import importlib.util
+
 import json
 import os
 from pathlib import Path
@@ -16,15 +17,48 @@ SPEC.loader.exec_module(mod)
 class WatchdogTests(unittest.TestCase):
     def test_probe_requires_active_service_health_version_and_ready_tunnel(self):
         with patch.object(mod, "systemctl") as svc, patch.object(mod, "http_json") as http, \
+             patch.object(mod, "managed_port", return_value=18765), \
              patch.object(mod, "current_version", return_value="0.67.2-ubuntu.1"), \
              patch.object(mod, "tunnel_ready", return_value=True):
             svc.return_value.stdout = "active\n"
             http.return_value = {"ok": True, "version": "0.67.2-ubuntu.1"}
             self.assertEqual(mod.probe(), (True, "healthy"))
+            http.assert_called_once_with("/healthz", 18765)
             http.return_value = {"ok": True, "version": "other"}
             self.assertEqual(mod.probe(), (False, "mcp_health_or_version"))
             svc.return_value.stdout = "inactive\n"
             self.assertEqual(mod.probe(), (False, "systemd_inactive"))
+
+    def test_custom_port_and_invalid_config_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(mod, "CONFIG", root), patch.object(mod, "STATE", root / "state.json"), \
+                 patch.object(mod, "systemctl") as service:
+                self.assertEqual(mod.managed_port(), 8683)
+                env = root / "openai.env"
+                for value in ("18765", '"18765"', "'18765'"):
+                    env.write_text("RWMCP_PORT=" + value + "\n")
+                    self.assertEqual(mod.managed_port(), 18765)
+                for value in ("0", "65536", "8683; echo nope", "8683\nRWMCP_PORT=18765"):
+                    env.write_text("RWMCP_PORT=" + value + "\n")
+                    self.assertEqual(mod.run(True), 2)
+                service.assert_not_called()
+                self.assertFalse((root / "state.json").exists())
+
+    def test_concurrent_watchdog_skips_without_consuming_budget(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state.json"
+            with patch.object(mod, "STATE", state), patch.object(mod, "probe") as probe:
+                with mod.exclusive_state() as acquired:
+                    self.assertTrue(acquired)
+                    self.assertEqual(mod.run(True), 0)
+                    probe.assert_not_called()
+                    self.assertFalse(state.exists())
+
+    def test_health_redirects_fail_closed(self):
+        handler = mod.LoopbackOnlyRedirect()
+        with self.assertRaises(ValueError):
+            handler.redirect_request(None, None, 302, "", {}, "http://example.invalid")
 
     def test_failures_must_be_consecutive(self):
         s = {"consecutiveFailures": 2, "lastRestart": 0, "restartTimes": []}

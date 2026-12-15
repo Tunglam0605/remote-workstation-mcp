@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import errno
+import fcntl
+import re
+import stat
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -44,8 +47,38 @@ def systemctl(*args: str) -> subprocess.CompletedProcess[str]:
                           timeout=8, check=False, env=user_bus_env())
 
 
-def http_json(path: str) -> dict:
-    with urllib.request.urlopen(f"http://127.0.0.1:8683{path}", timeout=HEALTH_TIMEOUT) as response:
+def managed_port() -> int:
+    # Chỉ đọc cấu hình cổng của Direct Node; không nạp shell hoặc xuất thông tin bí mật.
+    try:
+        with (CONFIG / "openai.env").open(encoding="utf-8") as config:
+            values = [line.strip() for line in config if re.match(r"^\s*RWMCP_PORT\s*=", line)]
+    except FileNotFoundError:
+        values = []
+    if len(values) > 1:
+        raise ValueError("duplicate managed port")
+    value = values[0].split("=", 1)[1].strip() if values else "8683"
+    match = re.fullmatch(r"""(?:([0-9]{1,5})|"([0-9]{1,5})"|'([0-9]{1,5})')""", value)
+    if not match:
+        raise ValueError("invalid managed port")
+    port = int(next(group for group in match.groups() if group is not None))
+    if not 1024 <= port <= 65535:
+        raise ValueError("invalid managed port range")
+    return port
+
+
+class LoopbackOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("health endpoint redirect forbidden")
+
+
+def health_open(url: str):
+    # Không dùng proxy môi trường hoặc chuyển hướng ra khỏi loopback.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), LoopbackOnlyRedirect())
+    return opener.open(url, timeout=HEALTH_TIMEOUT)
+
+
+def http_json(path: str, port: int) -> dict:
+    with health_open(f"http://127.0.0.1:{port}{path}") as response:
         if response.status != 200:
             raise ValueError("bad HTTP status")
         obj = json.load(response)
@@ -66,7 +99,7 @@ def tunnel_health_base() -> str:
 
 
 def tunnel_ready() -> bool:
-    with urllib.request.urlopen(tunnel_health_base() + "/readyz", timeout=HEALTH_TIMEOUT) as response:
+    with health_open(tunnel_health_base() + "/readyz") as response:
         if response.status != 200:
             return False
         return response.read(64).strip() == b"ready"
@@ -81,13 +114,15 @@ def current_version() -> str:
 
 
 def probe() -> tuple[bool, str]:
+    # Cấu hình không hợp lệ không được tính như lỗi runtime để tự restart.
+    port = managed_port()
     try:
         if systemctl("is-active", SERVICE).stdout.strip() != "active":
             return False, "systemd_inactive"
     except (OSError, subprocess.TimeoutExpired):
         return False, "systemd_unavailable"
     try:
-        status = http_json("/healthz")
+        status = http_json("/healthz", port)
         if status.get("ok") is not True or status.get("version") != current_version():
             return False, "mcp_health_or_version"
     except (OSError, ValueError, KeyError, TimeoutError, urllib.error.URLError, json.JSONDecodeError):
@@ -186,7 +221,41 @@ def should_restart(state: dict, now: float) -> tuple[bool, str]:
     return True, "restart_allowed"
 
 
+@contextmanager
+def exclusive_state():
+    # Giữ lease trong toàn bộ probe, cập nhật ngân sách và restart.
+    STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if STATE.parent.is_symlink():
+        raise RuntimeError("state directory is symlink")
+    lock = STATE.with_suffix(".lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise RuntimeError("unsafe watchdog lock")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def run(recover: bool) -> int:
+    try:
+        with exclusive_state() as acquired:
+            if not acquired:
+                emit(status="deferred", gate="watchdog_busy")
+                return 0
+            return run_locked(recover)
+    except Exception as exc:
+        emit(status="watchdog_error", reason=type(exc).__name__)
+        return 2
+
+
+def run_locked(recover: bool) -> int:
     now = time.time()
     try:
         state = safe_state(now)

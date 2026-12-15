@@ -4,11 +4,12 @@
 
 Remote Workstation MCP (RWMCP) securely connects ChatGPT to Windows and Linux engineering workstations. Each machine can run as an independent Direct Node with its own outbound OpenAI Secure MCP Tunnel. The local owner decides what ChatGPT may read, modify, or execute, while the workstation MCP itself stays bound to loopback instead of being exposed directly to the Internet.
 
-## Platform support (from 2026-10-11)
+## Platform support (from 2026-12-15)
 
-**Windows is the only actively developed and newly released target.** Ubuntu/Linux is **legacy and frozen**: the verified Ubuntu Personal PC remains on `v0.66.0`, while Ubuntu Vision and SSD nodes are intentionally powered off and do not need recovery. Historical Ubuntu releases remain downloadable; no new Linux-target features, Ubuntu upgrades, or Ubuntu-specific CI certification will be produced.
+Windows and Ubuntu are active targets for the Cross-Platform Evolution candidate, sharing one Core and capability-discovered platform adapters. The previous Ubuntu freeze is historical. Existing published releases are immutable; new Linux release artifacts and live deployments require separate package, security and rollback qualification.
 
-For the exact pinned Ubuntu legacy installer, frozen-version safeguards, and Windows-only release rules, see [Platform support policy](docs/PLATFORM_SUPPORT_POLICY.md). An offline Ubuntu node is **not** an RWMCP outage when the owner intentionally turned it off.
+See [Platform support policy](docs/PLATFORM_SUPPORT_POLICY.md) for acceptance gates and the pinned historical Ubuntu installer. An offline node is not automatically woken.
+
 
 For the reusable Windows PCB design workflow, electrical acceptance contract, physical manufacturing holds and Work Session/Codex/Antigravity handoff rules, see [Windows engineering workflow acceptance](docs/WINDOWS_ENGINEERING_WORKFLOW_ACCEPTANCE.md).
 
@@ -37,7 +38,7 @@ The project has evolved from a secure remote-control bridge into a production-or
 
 ## Current release
 
-**Windows v0.71.0 release candidate (not published; active runtime remains v0.70.0-dev.10).** Action Schema **74** replaces 73 to expose four new KiCad MCP actions; refresh the ChatGPT custom-app tool catalog after a future owner-approved deployment. KiCad Agent now includes source-preserving DRC-gated placement and routing, rounded Edge.Cuts clearance, bounded copper endpoint repair, Specctra DSN export / guarded SES import and native zone refill. These are engineering review tools, **not autonomous fabrication approval**; full solver SES acceptance, 3D assembly and electrical signoff remain release caveats. Ubuntu legacy development remains frozen.
+**Windows v0.71.0 release candidate (not published; active runtime remains v0.70.0-dev.10).** Action Schema **74** replaces 73 to expose four new KiCad MCP actions; refresh the ChatGPT custom-app tool catalog after a future owner-approved deployment. KiCad Agent now includes source-preserving DRC-gated placement and routing, rounded Edge.Cuts clearance, bounded copper endpoint repair, Specctra DSN export / guarded SES import and native zone refill. These are engineering review tools, **not autonomous fabrication approval**; full solver SES acceptance, 3D assembly and electrical signoff remain release caveats. At the time of this candidate, Ubuntu legacy development was frozen; see the current platform policy above.
 
 **Stable release: v0.68.0 - channel=stable - Action Schema 65 - Engineering API 5.** This release promotes the reusable KiCad PCB Design Agent through Phases 7-17: design/visual review, layout optimization planning, constraints/DFM review, installed-library intelligence, schematic and PCB synthesis, STM32 pin planning, semantic pin-aware placement, bounded routing orchestration, electrical review and manufacturing-package gating. Fine-pitch STM32 routing now preserves no-connect parity, respects foreign-net pads and planned-route clearance, handles KiCad rotation semantics correctly, and includes an STM32F407 LQFP100 0.5 mm USB acceptance path. Controlled impedance, SI/EMI and other specialist claims remain explicitly deferred to KiCad/field-solver evidence rather than being guessed.
 

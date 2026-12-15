@@ -4,13 +4,12 @@
 >
 > This charter defines **why Remote Workstation MCP exists, what belongs in the platform, what belongs in extensions, and how new work is evaluated**. If a roadmap item, release note, implementation shortcut, or domain-specific feature conflicts with this charter, **this charter wins until it is deliberately amended**.
 
-## Active platform policy (owner decision, 2026-10-11)
+## Active platform policy (owner decision, 2026-12-15)
 
-**Windows is the sole active product-development and future-release target.** Windows feature design, KiCad/PCB tooling, automation, Control Center, Work Session lifecycle and release validation remain in scope.
+**Windows and Ubuntu are active product-development targets.** The common Core is shared; platform adapters and capability discovery retain OS-specific behavior. The earlier Ubuntu freeze is historical, and existing published release assets remain immutable.
 
-**Ubuntu/Linux is a frozen legacy platform:** no new features, updates, Ubuntu-specific CI, release artifacts or mandatory availability. The verified Ubuntu Personal PC stays on its observed `v0.66.0`. The owner intentionally powered off the Ubuntu Vision and external SSD machines; their offline status is expected, and their software versions must not be guessed. Previous GitHub Linux releases remain available **unchanged**.
+The binding [PLATFORM_SUPPORT_POLICY.md](PLATFORM_SUPPORT_POLICY.md) requires platform-specific acceptance, source/security review, rollback preparation and sequential owner-authorized deployment. CI coverage does not imply every capability is available on both operating systems, nor that a new release is ready. The canonical publisher remains Windows-only until Linux release qualification is complete. Offline nodes must not be woken automatically.
 
-The detailed platform-support and version-pinning rules are binding in [PLATFORM_SUPPORT_POLICY.md](PLATFORM_SUPPORT_POLICY.md). General Direct Node and multi-node architecture below remains technology-neutral as a design principle; it **does not** authorize restarting Ubuntu development or updating dormant Linux nodes. Reopening Linux development needs a new explicit owner decision.
 
 ## 1. Mission
 

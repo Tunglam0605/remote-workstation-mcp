@@ -1,56 +1,45 @@
-# RWMCP PLATFORM POLICY — WINDOWS ACTIVE / UBUNTU FROZEN
+# RWMCP Platform Support Policy — Windows and Ubuntu
 
-Effective: 2026-10-11. This policy records the owner's instruction: only Windows receives new RWMCP feature development, optimizations and new target-platform releases.
+Effective: 2026-12-15. The owner's Cross-Platform Evolution goal supersedes the 2026-10-11 Ubuntu development freeze. Windows and Ubuntu share one actively developed Core and platform-specific adapters. This authorizes development and staging, not unqualified release or automatic production deployment.
 
 ## 1. Target-platform matrix
 
-| Platform | Status | Release/development policy |
+| Platform | Development status | Deployment gate |
 |---|---|---|
-| Windows engineering workstations | ACTIVE | New features, tooling, Control Center, KiCad/PCB, security and performance work, Windows CI and Windows releases |
-| Ubuntu Personal PC | FROZEN / LEGACY | Remain on observed installed v0.66.0; no automatic upgrades or new feature builds |
-| Ubuntu Vision PC | OFF BY OWNER | Do not wake, restart, connect or count offline as a failure; software version currently unverified |
-| External SSD Ubuntu PC | OFF BY OWNER | Do not wake, restart, connect or count offline as a failure; software version currently unverified |
-| Other Linux deployments | LEGACY | Existing historical release assets only; no new Linux-specific development or compatibility promise |
+| Windows engineering workstations | Active | Preserve Windows capabilities; full regression, package and rollback evidence |
+| Ubuntu Personal PC | Active target; currently unreachable | Verify identity, installed version, health and resources before staging |
+| Ubuntu Vision PC | Active target | Dedicated staging, Linux regression, package and rollback evidence |
+| External SSD Ubuntu PC | Active target | Dedicated staging, storage and health preflight, Linux regression and rollback evidence |
+| Other Linux distributions | Not qualified | No compatibility claim without explicit acceptance |
 
-The v0.66.0 pin is a verified observation **for Ubuntu Personal PC only**. It must not be applied to Vision/SSD without explicit approval and version inspection.
+Platform-specific tools remain capability-discovered. Windows-only integrations do not become Linux capabilities merely by sharing a codebase. Offline nodes are not automatically woken or rebooted.
 
-The Linux code stays in Git history. It is not deleted, rolled back, rebuilt or silently modified. Code shared with Windows may still be present but new Windows releases carry **no claim of Ubuntu compatibility**.
+## 2. Immutable historical baseline
 
-## 2. Immutable legacy Linux baseline
-
-The existing canonical v0.66.0 release is published at:
+The canonical v0.66.0 release remains available unchanged:
 https://github.com/Tunglam0605/remote-workstation-mcp/releases/tag/v0.66.0
 
-It contains the original install-linux.sh, archive and SHA256SUMS.txt; keep those assets untouched. Do not create a new Linux release from Windows HEAD.
-
-For an owner-approved *new installation* explicitly requesting that frozen version, download the installer from this exact release and force the matching version:
+For an explicitly requested historical installation, inspect and verify the exact release assets and pin its installer:
 
     curl -fsSL -o install-linux-v0.66.0.sh https://github.com/Tunglam0605/remote-workstation-mcp/releases/download/v0.66.0/install-linux.sh
     RWMCP_VERSION=0.66.0 bash ./install-linux-v0.66.0.sh
 
-Inspect and verify downloads as usual. Do NOT execute by default. The old installer otherwise resolves the newest stable GitHub release, which might be a future Windows-only version.
+Do not execute by default. Historical versions do not establish the currently installed version or an ongoing security-maintenance guarantee.
 
-Already-installed legacy Ubuntu nodes should remain untouched. Their existing updater state is unknown; if an operational freeze requires disabling a local auto-updater, inspect that machine and obtain separate user authorization before making changes. Historical v0.66.0 is not an ongoing security-maintained branch. Notify the owner if a critical vulnerability affects it.
+## 3. CI and release policy
 
-## 3. Release and CI policy
+- PR/main CI validates Windows and Ubuntu: dependency audit, SBOM, TypeScript, architecture, security, regression and Direct Goal acceptance.
+- Preserve Windows packed-runtime, PowerShell, ConPTY and recovery validation; qualify Linux compiler and platform lifecycle separately.
+- The existing canonical publisher remains Windows-only until Linux package installation, recovery and rollback are qualified and the publication workflow is deliberately updated. Do not advertise a dual-platform release before those gates pass.
+- Existing release tags and assets are immutable. New artifacts require versioned manifests, SHA-256 verification, source/security review and platform acceptance.
+- CI does not automatically deploy owner workstations.
 
-- PR/main CI shall validate **Windows only**: dependency audit, SBOM, TypeScript, architecture boundaries, tests, Windows PTY/ConPTY, packed runtime, PowerShell scripts, recovery and update safety.
-- Canonical release and release-request workflows use Windows GitHub-hosted runners.
-- Newly published Windows release assets are the versioned npm tarball, Windows installers (install-windows.ps1 and install-windows.cmd), SBOM and SHA256SUMS.txt. Do not bundle a new install-linux.sh asset.
-- Older releases, including v0.66.0, are immutable. Do not edit their tags or release artifacts.
-- These changes must go through a review PR and Windows CI before merging. They do not deploy any workstation automatically.
-- Shared source files and older Linux scripts may remain for compatibility/history. New releases are **not tested or advertised as Linux-compatible**.
+## 4. Deployment policy
 
-## 4. Engineering focus
+Inventory each node and its installed capabilities first. Use isolated staging and retain the previous runtime and compatible state. Confirm idle resources and owner authorization, then switch and verify nodes sequentially: Windows, SSD, Personal PC, Vision PC. Stop on regression or unavailable prerequisites; restore the last qualified version if necessary. Never modify unrelated production projects, global toolchains or permission policy as a workaround.
 
-ACTIVE: Windows Control Center, secure tunnel, permission boundaries, health/recovery, update rollback, engineering desktop tools, KiCad schematic/PCB, browser automation, file workflows, media pipelines and reliable Work Sessions.
+## 5. Engineering focus
 
-FROZEN: Linux/Ubuntu systemd behavior, SocketCAN capture implementation, Linux installers, Ubuntu GUI, distro compatibility, Ubuntu device tuning, Ubuntu deployment or automatic OS updates.
+Shared Core: Direct Goal, Work Sessions, typed tools, policy and audit, capability discovery, orchestration, multi-node coordination, state and evidence. Platform adapters: filesystem/process behavior, terminal, toolchains, service lifecycle, recovery, device access and Control Center. Optional AI workers remain supported but are not required by Direct Goal. No background ChatGPT model invocation is promised.
 
-Offline Vision/SSD nodes are **expected-off**, not production outages, until the owner explicitly asks to power them up. No agent should attempt wake/reboot/connection repair or background monitoring for those nodes.
-
-## 5. Reversal procedure
-
-Reopening Ubuntu development requires a new explicit owner instruction, platform-policy change and complete Linux regression/acceptance suite. Do not reactivate Linux CI or upgrade legacy Ubuntu devices by accident.
-
-This policy does not weaken source security, user permissions, hardware interlocks, rollback/backup, or the public RWMCP tool contracts.
+This policy preserves the existing security boundaries, hardware interlocks and public tool contracts. Release qualification is separate from source-level test success.

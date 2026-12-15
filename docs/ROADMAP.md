@@ -1,8 +1,9 @@
 # Roadmap
 
-## Platform freeze decision — 2026-10-11
+## Cross-platform evolution — 2026-12-15
 
-Development and new releases target **Windows only**. Ubuntu/Linux is a frozen legacy product line; the verified Ubuntu Personal PC remains at **v0.66.0**, and owner-powered-off Vision/SSD nodes are exempt from uptime/reconnect requirements. Historical Ubuntu binaries/installers remain immutable. Older Linux-specific roadmap entries below are archival history, not future planned work. See [PLATFORM_SUPPORT_POLICY.md](PLATFORM_SUPPORT_POLICY.md).
+The owner has reopened Ubuntu development alongside Windows. The common-source candidate prioritizes Direct Goal, platform adapter parity, robust state and recovery, capability-discovered toolchains, multi-node control and dual-platform CI. Release and deployment remain gated by platform-specific package/rollback acceptance; historical release artifacts remain immutable. See [PLATFORM_SUPPORT_POLICY.md](PLATFORM_SUPPORT_POLICY.md).
+
 
 ## Stable baseline — v0.68.0
 

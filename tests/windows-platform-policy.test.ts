@@ -7,23 +7,38 @@ import YAML from 'yaml';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const read = (relative: string) => readFileSync(path.join(repo, relative), 'utf8');
+type Job = {
+  'runs-on'?: string;
+  strategy?: { matrix?: { os?: string[] } };
+  steps?: Array<{ name?: string; run?: string; env?: Record<string, string> }>;
+};
 const workflow = (name: string) => YAML.parse(read('.github/workflows/' + name)) as {
-  jobs: Record<string, { 'runs-on'?: string; steps?: Array<{name?: string; run?: string}> }>
+  jobs: Record<string, Job>;
 };
 
-test('active CI tests Windows rather than developing frozen Ubuntu', () => {
+test('active CI qualifies both platforms and retains Windows lifecycle gates', () => {
   const ci = workflow('ci.yml');
-  assert.deepEqual(Object.keys(ci.jobs), ['build-test-windows']);
   const win = ci.jobs['build-test-windows'];
+  const linux = ci.jobs['build-test-ubuntu'];
+  const direct = ci.jobs['direct-goal-acceptance'];
   assert.equal(win['runs-on'], 'windows-latest');
-  const steps = win.steps ?? [];
-  assert.ok(steps.some(s => s.name === 'Audit production dependencies'));
-  assert.ok(steps.some(s => s.name === 'Generate CycloneDX SBOM'));
-  assert.ok(steps.some(s => s.name === 'Smoke-test packed Windows engineering runtime'));
-  assert.ok(steps.some(s => s.name === 'PTY/ConPTY lifecycle soak'));
+  assert.equal(linux['runs-on'], 'ubuntu-latest');
+  assert.deepEqual(direct.strategy?.matrix?.os, ['windows-latest', 'ubuntu-latest']);
+  for (const job of [win, linux]) {
+    const steps = job.steps ?? [];
+    for (const command of ['npm test', 'npm run build', 'npm run security:scan', 'npm run architecture:check', 'npm run supply-chain:validate']) {
+      assert.ok(steps.some(s => s.run === command), command);
+    }
+    assert.ok(steps.some(s => s.run === 'npm audit --omit=dev --audit-level=high'));
+    assert.ok(steps.some(s => s.name === 'Generate CycloneDX SBOM'));
+  }
+  assert.ok(win.steps?.some(s => s.name === 'Smoke-test packed Windows engineering runtime'));
+  assert.ok(win.steps?.some(s => s.name === 'PTY/ConPTY lifecycle soak'));
+  assert.ok(linux.steps?.some(s => s.name === 'Direct Goal compiler integration (GNU Make/GCC)'));
+  assert.ok(direct.steps?.some(s => s.env?.DIRECT_TEST_BUILD_PROVIDER === 'node' && s.run === 'node scripts/smoke-direct-goal-mcp.mjs'));
 });
 
-test('future release jobs only publish Windows installer artifacts', () => {
+test('canonical publisher remains Windows-only pending Linux release qualification', () => {
   const release = workflow('release.yml');
   const request = workflow('release-request.yml');
   assert.equal(release.jobs.release['runs-on'], 'windows-latest');
@@ -37,14 +52,15 @@ test('future release jobs only publish Windows installer artifacts', () => {
   assert.match(combined, /smoke-package-windows[.]ps1/);
 });
 
-test('legacy Ubuntu release is deliberately version-pinned and kept immutable', () => {
+test('historical Ubuntu release stays immutable under active cross-platform policy', () => {
   const policy = read('docs/PLATFORM_SUPPORT_POLICY.md');
   const charter = read('docs/PROJECT_CHARTER.md');
-  assert.match(charter, /Windows is the sole active product-development/);
-  assert.match(charter, /PLATFORM_SUPPORT_POLICY\.md/);
+  assert.match(charter, /Windows and Ubuntu are active product-development targets/);
+  assert.match(charter, /PLATFORM_SUPPORT_POLICY[.]md/);
   assert.match(policy, /v0[.]66[.]0/);
   assert.match(policy, /RWMCP_VERSION=0[.]66[.]0/);
   assert.match(policy, /Ubuntu Vision PC/);
   assert.match(policy, /External SSD Ubuntu PC/);
-  assert.match(policy, /historical|legacy|immutable/i);
+  assert.match(policy, /immutable/i);
+  assert.match(policy, /canonical publisher remains Windows-only until Linux/);
 });

@@ -278,17 +278,35 @@ def run_locked(recover: bool) -> int:
             emit(status="unhealthy", reason=reason, failedChecks=state["consecutiveFailures"], action="deferred", gate=why)
             # Timer is running as designed; the unhealthy observation remains in journal.
             return 0
-        # Record restart budget BEFORE issuing any action, even on failure.
-        state["lastRestart"] = now
-        state["restartTimes"].append(now)
-        state["consecutiveFailures"] = 0
-        save_state(state)
-        result = systemctl("restart", SERVICE)
-        if result.returncode:
-            emit(status="unhealthy", reason=reason, action="restart_failed", code=result.returncode)
-            return 2
-        emit(status="recovering", reason=reason, action="mcp_service_restart", restarts24h=len(state["restartTimes"]))
-        return 0
+        # Share the managed lifecycle lock; do not restart during a version switch.
+        lock = DATA / ".lifecycle-lock"
+        try:
+            lock.mkdir(mode=0o700)
+        except FileExistsError:
+            save_state(state)
+            emit(status="deferred", gate="lifecycle_busy")
+            return 0
+        try:
+            (lock / "owner.json").write_text(json.dumps({"pid": os.getpid(), "kind": "watchdog"}) + "\n", encoding="utf-8")
+            busy, why = active_interlocks()
+            if busy:
+                save_state(state)
+                emit(status="deferred", gate=why)
+                return 0
+            # Consume restart budget BEFORE issuing the operation.
+            state["lastRestart"] = now
+            state["restartTimes"].append(now)
+            state["consecutiveFailures"] = 0
+            save_state(state)
+            result = systemctl("restart", SERVICE)
+            if result.returncode:
+                emit(status="unhealthy", reason=reason, action="restart_failed", code=result.returncode)
+                return 2
+            emit(status="recovering", reason=reason, action="mcp_service_restart", restarts24h=len(state["restartTimes"]))
+            return 0
+        finally:
+            (lock / "owner.json").unlink(missing_ok=True)
+            lock.rmdir()
     except Exception as exc:
         emit(status="watchdog_error", reason=type(exc).__name__)
         return 2

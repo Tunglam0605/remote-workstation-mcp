@@ -127,6 +127,7 @@ class WatchdogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state_file = Path(directory) / "watchdog.json"
             with patch.object(mod, "STATE", state_file), \
+                 patch.object(mod, "DATA", Path(directory)), \
                  patch.object(mod, "probe", return_value=(False, "mcp_health_unreachable")), \
                  patch.object(mod, "active_interlocks", return_value=(False, "ok")), \
                  patch.object(mod, "systemctl") as service:
@@ -140,6 +141,24 @@ class WatchdogTests(unittest.TestCase):
                 self.assertEqual(mod.run(True), 0)  # cooldown/threshold prevents another restart
                 self.assertEqual(service.call_count, 1)
 
+
+
+
+    def test_lifecycle_transaction_defers_watchdog_without_consuming_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state_file = root / "watchdog.json"
+            (root / ".lifecycle-lock").mkdir()
+            with patch.object(mod, "STATE", state_file), \
+                 patch.object(mod, "DATA", root), \
+                 patch.object(mod, "probe", return_value=(False, "mcp_health_unreachable")), \
+                 patch.object(mod, "active_interlocks", return_value=(False, "ok")), \
+                 patch.object(mod, "systemctl") as service:
+                for _ in range(4):
+                    self.assertEqual(mod.run(True), 0)
+                service.assert_not_called()
+                self.assertEqual(mod.safe_state(mod.time.time())["restartTimes"], [])
+                self.assertTrue((root / ".lifecycle-lock").is_dir())
 
 
 if __name__ == "__main__":

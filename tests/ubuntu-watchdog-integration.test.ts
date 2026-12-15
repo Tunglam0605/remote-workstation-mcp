@@ -14,6 +14,6 @@ test('Ubuntu watchdog regression suite passes without touching running services'
   });
   assert.equal(result.error, undefined, String(result.error));
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.match(result.stderr, /Ran 12 tests/);
+  assert.match(result.stderr, /Ran 13 tests/);
   assert.match(result.stderr, /OK/);
 });

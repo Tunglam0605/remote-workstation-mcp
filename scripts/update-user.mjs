@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { compareSemver, isPatchUpgrade, normalizeVersion, parseSemver } from './lib/semver.mjs';
 import { fetchReleaseAsset, verifySha256 } from './lib/release-download.mjs';
+import { activeWorkSessionInterlocks, withLifecycleLock, assertIdle, switchRuntime, managedPort, waitForVersion, verifyInstalledCli, validateSlot } from './lib/linux-lifecycle.mjs';
 
 const exec = promisify(execFile);
 const home = os.homedir();
@@ -33,29 +34,6 @@ async function resolveNpmExecutable() {
 }
 if (!validModes.has(updateMode)) throw new Error(`Invalid RWMCP_UPDATE_MODE '${updateMode}'.`);
 if (scheduled && updateMode === 'off') process.exit(0);
-
-async function activeWorkSessionInterlocks() {
-  const file = path.join(configHome, 'runtime', 'work-session-interlocks.json');
-  try {
-    const parsed = JSON.parse((await fs.readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
-    if (parsed?.version !== 1 || !Array.isArray(parsed.records)) {
-      throw new Error('invalid Work Session interlock state');
-    }
-    return parsed.records.filter(record => {
-      const pid = Number(record?.pid);
-      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (error) {
-        return error?.code === 'EPERM';
-      }
-    });
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw new Error(`Unable to verify Work Session lifecycle interlocks: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
 
 async function readInstalledVersion() {
   try {
@@ -86,21 +64,6 @@ async function exists(target) {
   try { await fs.access(target); return true; } catch { return false; }
 }
 
-async function managedMcpPort() {
-  try {
-    const text = await fs.readFile(path.join(configHome, 'openai.env'), 'utf8');
-    const match = /^RWMCP_PORT=(?:["']?)(\d+)/m.exec(text);
-    if (match) return Number(match[1]);
-  } catch {}
-  try {
-    const settings = JSON.parse((await fs.readFile(path.join(configHome, 'settings.json'), 'utf8')).replace(/^\uFEFF/, ''));
-    const value = Number(settings?.mcpPort);
-    if (Number.isInteger(value) && value >= 1024 && value <= 65535) return value;
-  } catch {}
-  const envPort = Number(process.env.RWMCP_PORT);
-  return Number.isInteger(envPort) && envPort >= 1024 && envPort <= 65535 ? envPort : 8683;
-}
-
 async function managedServiceName() {
   const direct = path.join(home, '.config/systemd/user/remote-workstation-mcp-openai.service');
   return await exists(direct) ? 'remote-workstation-mcp-openai.service' : 'remote-workstation-mcp.service';
@@ -120,33 +83,16 @@ function linuxUserSystemdEnv() {
 async function restartService() {
   const service = await managedServiceName();
   try {
-    await exec('systemctl', ['--user', 'restart', service], { env: linuxUserSystemdEnv() });
+    await exec('systemctl', ['--user', 'restart', service], { env: linuxUserSystemdEnv(), timeout: 30000 });
   } catch (error) {
     throw new Error(`Failed to restart ${service}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
-async function waitForHealth(expectedVersion) {
-  const port = await managedMcpPort();
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000) });
-      if (response.ok) {
-        const body = await response.json();
-        if (body?.ok === true && body?.version === expectedVersion) return true;
-      }
-    } catch {
-      // Service may still be restarting.
-    }
-    await new Promise(resolve => setTimeout(resolve, 500));
-  }
-  return false;
-}
-
 const installed = await readInstalledVersion();
 const release = await latestRelease();
 const latest = normalizeVersion(release.tag_name);
-if (!parseSemver(latest)) throw new Error(`Latest GitHub release tag '${release.tag_name}' is not a supported semantic version.`);
+if (!parseSemver(latest)||!/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$/.test(latest)) throw new Error(`Latest GitHub release tag '${release.tag_name}' is not a supported semantic version.`);
 
 let comparison;
 if (installed !== undefined) {
@@ -182,7 +128,7 @@ console.log(JSON.stringify({
 // Never downgrade automatically or manually. A downgrade must be an explicit rollback to a locally retained version slot.
 if (checkOnly || !updateAvailable || installedIsNewer || !scheduledMayApply(installed, latest)) process.exit(0);
 
-const activeInterlocks = await activeWorkSessionInterlocks();
+const activeInterlocks = await activeWorkSessionInterlocks(configHome);
 if (activeInterlocks.length > 0) {
   const message = `NODE_BUSY: ${activeInterlocks.length} active Work Session workflow interlock(s) prevent runtime update.`;
   if (scheduled) {
@@ -210,43 +156,33 @@ try {
   const expected = expectedLine.trim().split(/\s+/)[0].toLowerCase();
   verifySha256(archive, expected);
 
-  const versionDir = path.join(dataHome, 'versions', latest);
-  await fs.rm(versionDir, { recursive: true, force: true });
-  await fs.mkdir(versionDir, { recursive: true });
-  await exec('tar', ['-xzf', tgzPath, '--strip-components=1', '-C', versionDir]);
-  const npm = await resolveNpmExecutable();
-  const npmEnv = {
-    ...process.env,
-    PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter)
-  };
-  await exec(npm, ['install', '--omit=dev', '--no-audit', '--no-fund'], { cwd: versionDir, env: npmEnv });
-
-  const current = path.join(dataHome, 'current');
-  const previous = path.join(dataHome, 'previous');
-  let oldTarget;
-  try { oldTarget = await fs.realpath(current); } catch { oldTarget = undefined; }
-  if (oldTarget) {
-    await fs.rm(previous, { force: true });
-    await fs.symlink(oldTarget, previous);
-  }
-  const candidate = path.join(dataHome, '.current-next');
-  await fs.rm(candidate, { force: true });
-  await fs.symlink(versionDir, candidate);
-  await fs.rename(candidate, current);
-
-  try {
-    await restartService();
-    if (!(await waitForHealth(latest))) throw new Error('Health check failed after upgrade.');
-    console.log(`Upgrade successful: ${installed ?? 'unknown'} -> ${latest}`);
-  } catch (error) {
-    if (!oldTarget) throw error;
-    const rollbackLink = path.join(dataHome, '.current-rollback');
-    await fs.rm(rollbackLink, { force: true });
-    await fs.symlink(oldTarget, rollbackLink);
-    await fs.rename(rollbackLink, current);
-    await restartService();
-    throw new Error(`Upgrade failed and was rolled back: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  await withLifecycleLock(dataHome,async()=>{
+    await assertIdle(configHome);
+    const actual=await readInstalledVersion();
+    if(!actual||actual!==installed||compareSemver(latest,actual)<=0)throw new Error('Installed version changed or missing; refresh update plan.');
+    const versionDir=path.join(dataHome,'versions',latest);
+    // Never overwrite an existing version, including the previous rollback slot.
+    await fs.mkdir(path.dirname(versionDir),{recursive:true});
+    await fs.mkdir(versionDir,{mode:0o700});
+    try {
+      await exec('tar',['-xzf',tgzPath,'--strip-components=1','-C',versionDir]);
+      const npm = await resolveNpmExecutable();
+      const npmEnv = {
+        ...process.env,
+        PATH: [path.dirname(process.execPath), process.env.PATH].filter(Boolean).join(path.delimiter)
+      };
+      await exec(npm, ['install','--omit=dev','--no-audit','--no-fund','--ignore-scripts'],{ cwd: versionDir, env: npmEnv });
+      await validateSlot(dataHome,versionDir);
+      await verifyInstalledCli(versionDir,latest);
+    } catch(error) {
+      // Only the directory created by this transaction is removed.
+      await fs.rm(versionDir,{recursive:true,force:true});
+      throw error;
+    }
+    const port=await managedPort(configHome);
+    await switchRuntime({dataHome,configHome,target:versionDir,restart:restartService,health:v=>waitForVersion(port,v)});
+    console.log('Upgrade successful: '+installed+' -> '+latest);
+  });
 } finally {
   await fs.rm(temp, { recursive: true, force: true });
 }

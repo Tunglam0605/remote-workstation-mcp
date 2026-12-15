@@ -12,6 +12,13 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" && -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "$XD
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STAGE_ONLY=false
+if [[ "${1:-}" == "--stage-only" ]]; then
+  STAGE_ONLY=true
+  [[ -n "${RWMCP_HOME:-}" && -n "${RWMCP_CONFIG_HOME:-}" ]] || { echo "Stage-only requires explicit isolated data/config roots." >&2; exit 1; }
+elif [[ $# -ne 0 ]]; then
+  echo "Unsupported installer argument." >&2; exit 1
+fi
 DATA_HOME="${RWMCP_HOME:-$HOME/.local/share/remote-workstation-mcp}"
 CONFIG_HOME="${RWMCP_CONFIG_HOME:-$HOME/.config/remote-workstation-mcp}"
 SERVICE_DIR="$HOME/.config/systemd/user"
@@ -60,24 +67,40 @@ else
   [[ -f "$ROOT/dist/cli.js" ]] || { echo "Prebuilt release is missing dist/cli.js." >&2; exit 1; }
 fi
 
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?$ ]] || { echo "Unsafe package version." >&2; exit 1; }
 VERSION_DIR="$DATA_HOME/versions/$VERSION"
-mkdir -p "$DATA_HOME/versions" "$DATA_HOME/runtime" "$CONFIG_HOME" "$SERVICE_DIR"
+mkdir -p "$DATA_HOME/versions" "$DATA_HOME/runtime" "$CONFIG_HOME"
+LOCK="$DATA_HOME/.lifecycle-lock"
+mkdir -m 700 "$LOCK" || { echo "LIFECYCLE_BUSY: inspect existing lock." >&2; exit 1; }
+TMP=""
+OWN_SLOT=false
+cleanup_install() {
+  if [[ "$OWN_SLOT" == true ]]; then rm -rf -- "$VERSION_DIR"; fi
+  if [[ -n "$TMP" ]]; then rm -rf -- "$TMP"; fi
+  rm -f -- "$LOCK/owner.json"
+  rmdir -- "$LOCK"
+}
+trap cleanup_install EXIT
+printf '{"pid":%s,"kind":"install"}\n' "$$" > "$LOCK/owner.json"
+node --input-type=module -e 'import {assertIdle} from "./scripts/lib/linux-lifecycle.mjs"; await assertIdle(process.argv[1]);' "$CONFIG_HOME"
+if [[ "$STAGE_ONLY" != true ]]; then mkdir -p "$SERVICE_DIR"; fi
 chmod 700 "$DATA_HOME" "$DATA_HOME/runtime" "$CONFIG_HOME" || true
 ROOT_REAL="$(readlink -f "$ROOT")"
 VERSION_REAL="$(readlink -m "$VERSION_DIR")"
 if [[ "$ROOT_REAL" != "$VERSION_REAL" ]]; then
-  rm -rf "$VERSION_DIR"
-  mkdir -p "$VERSION_DIR"
+  mkdir -m 700 "$VERSION_DIR" || { echo "Version slot exists; preserve it and use a new version." >&2; exit 1; }
+  OWN_SLOT=true
   if [[ "$INSTALL_KIND" == "source" ]]; then
     TMP="$(mktemp -d)"
-    trap 'rm -rf "$TMP"' EXIT
+
     PACK="$(npm pack --pack-destination "$TMP" --silent)"
     tar -xzf "$TMP/$PACK" --strip-components=1 -C "$VERSION_DIR"
   else
     (cd "$ROOT" && tar --exclude='./node_modules' --exclude='./.git' -cf - .) | tar -xf - -C "$VERSION_DIR"
   fi
 else
-  echo "Release is already located in target version slot; preserving packaged files."
+  echo "Refusing to reinstall into an existing version slot." >&2
+  exit 1
 fi
 (
   cd "$VERSION_DIR"
@@ -86,6 +109,19 @@ fi
 BUILT_VERSION="$(node "$VERSION_DIR/dist/cli.js" --version)"
 [[ "$BUILT_VERSION" == "$VERSION" ]] || { echo "Installed runtime version mismatch: package=$VERSION dist=$BUILT_VERSION" >&2; exit 1; }
 
+# Preserve a qualified immutable slot even if later service activation fails.
+OWN_SLOT=false
+if [[ "$STAGE_ONLY" == true ]]; then
+  echo "STAGED_ONLY: $VERSION_DIR"
+  exit 0
+fi
+node --input-type=module -e 'import {assertIdle} from "./scripts/lib/linux-lifecycle.mjs"; await assertIdle(process.argv[1]);' "$CONFIG_HOME"
+# Preserve the existing service configuration and switch through the shared transaction.
+if [[ -L "$DATA_HOME/current" || -e "$DATA_HOME/current" ]]; then
+  cleanup_install
+  trap - EXIT
+  exec node "$ROOT/scripts/rollback-user.mjs" --activate "$VERSION"
+fi
 WORKSPACE="$HOME/RemoteWorkspaces"
 mkdir -p "$WORKSPACE"
 if [[ ! -f "$CONFIG_HOME/policy.yaml" ]]; then

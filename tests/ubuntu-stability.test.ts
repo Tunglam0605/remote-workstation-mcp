@@ -72,5 +72,8 @@ test('Ubuntu recovery/doctor tolerate owner-local binaries and SSH user sessions
   assert.match(doctor, /\.local\/bin/);
   assert.match(doctor, /DBUS_SESSION_BUS_ADDRESS/);
   assert.match(rollback, /DBUS_SESSION_BUS_ADDRESS/);
-  assert.match(rollback, /AbortSignal\.timeout\(5000\)/);
+  const lifecycle = await fs.readFile(path.resolve('scripts/lib/linux-lifecycle.mjs'),'utf8');
+  assert.match(rollback,/rollback-user\.mjs/);
+  assert.match(lifecycle,/AbortSignal\.timeout\(1000\)/);
+  assert.match(lifecycle,/body\.version===version/);
 });

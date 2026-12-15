@@ -130,6 +130,7 @@ const TOOL_SCOPES: Record<string, WorkstationScope> = {
   work_direct_goal_start: 'workstation.write',
   work_direct_goal_status: 'workstation.read',
   work_direct_goal_edit: 'workstation.write',
+  work_direct_goal_file: 'workstation.write',
   work_direct_goal_verify: 'workstation.execute',
   work_direct_goal_checkpoint: 'workstation.write',
   work_direct_goal_pause: 'workstation.write',

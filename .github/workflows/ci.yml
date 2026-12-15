@@ -28,6 +28,7 @@ jobs:
         env:
           DIRECT_TEST_BUILD_PROVIDER: node
           DIRECT_TEST_TURN_LEASE: '1'
+          DIRECT_TEST_FILE_LIFECYCLE: '1'
         run: node scripts/smoke-direct-goal-mcp.mjs
       - name: Direct Goal compiler acceptance
         if: runner.os == 'Linux'

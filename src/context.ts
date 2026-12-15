@@ -217,7 +217,7 @@ export async function createContext() {
   const engineeringWorkflowExecution = new EngineeringWorkflowExecutionService(engineering.workflows, workflowRuns, qualityObservations, nodeInterlocks);
   const taskWorkflowExecution = new TaskWorkflowExecutionService(taskGraphs, taskExecutor, engineeringWorkflowExecution, taskAttempts, workerProviders, workSessions, worktreeManager, executionPolicy, desktopNotifications);
   const objectiveWaveExecution = new ObjectiveWaveExecutionService(schedulerAwareness, taskWorkflowExecution, taskGraphs);
-  const directGoal = new DirectGoalController(new DirectGoalStore(), workSessions, worktreeManager, paths, new FilesystemAdapter(policy, paths), engineeringWorkflowExecution, workflowRuns);
+  const directGoal = new DirectGoalController(new DirectGoalStore(), workSessions, worktreeManager, paths, new FilesystemAdapter(policy, paths), engineeringWorkflowExecution, workflowRuns, git);
   const objectiveGoalLoop = new ObjectiveGoalLoopService(taskGraphs, objectiveWaveExecution,
     new GoalRecoveryService(taskAttempts, workflowRuns, taskGraphs, worktreeManager, paths), new GoalCheckpointStore());
   process.once('beforeExit', () => {

@@ -10,6 +10,7 @@ import type { WorkSessionStore } from './work-session.js';
 import type { WorktreeManager } from './worktree-manager.js';
 import type { PathGuard } from './security/path-guard.js';
 import type { FilesystemAdapter } from './adapters/filesystem.js';
+import type { GitAdapter } from './adapters/git.js';
 import type { EngineeringWorkflowExecutionService } from './engineering-workflow-execution.js';
 import type { WorkflowRunStore } from './workflow-run-store.js';
 
@@ -27,9 +28,10 @@ export class DirectGoalController {
     private readonly sessions:Pick<WorkSessionStore,'inspect'>,
     private readonly trees:Pick<WorktreeManager,'status'>,
     private readonly paths:Pick<PathGuard,'resolveExisting'>,
-    private readonly files:Pick<FilesystemAdapter,'read'|'patch'>,
+    private readonly files:Pick<FilesystemAdapter,'read'|'patch'|'write'|'removeIfUnchanged'>,
     private readonly workflows:Pick<EngineeringWorkflowExecutionService,'run'>,
-    private readonly runs:Pick<WorkflowRunStore,'get'>
+    private readonly runs:Pick<WorkflowRunStore,'get'>,
+    private readonly git:Pick<GitAdapter,'rollbackBlob'>
   ) {}
 
   private async identity(sessionId:string):Promise<Identity> {
@@ -83,16 +85,34 @@ export class DirectGoalController {
     if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1)throw new Error('DIRECT_GOAL_REGULAR_FILE_REQUIRED');
     return (await this.files.read(i.workspace,path.join(i.worktreePath,file))).sha256;
   }
+  private async lifecycleHash(i:Identity,file:string):Promise<string|null>{
+    const root=await this.paths.resolveExisting(i.workspace,i.worktreePath);
+    const expected=path.resolve(root,file);
+    const parent=await this.paths.resolveExisting(i.workspace,path.join(i.worktreePath,path.dirname(file)));
+    if(path.relative(path.dirname(expected),parent)!=='')throw new Error('DIRECT_GOAL_FILE_ALIAS_OR_ESCAPE');
+    try{await fs.lstat(expected);}
+    catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
+    return this.fileHash(i,file);
+  }
   private async snapshot(i:Identity,spec:DirectSpec,protectedHashes?:Record<string,string>){
-    const items:Record<string,string>=Object.create(null);
+    const items:Record<string,string|null>=Object.create(null);
     for(const file of [...spec.editableFiles,...spec.protectedFiles].sort())items[file]=await this.fileHash(i,file);
     for(const file of spec.protectedFiles)if(protectedHashes&&items[file]!==protectedHashes[file])throw new Error('DIRECT_GOAL_PROTECTED_FILE_CHANGED: '+file);
-    return {hash:digest(JSON.stringify(items)),protectedHashes:Object.fromEntries(spec.protectedFiles.map(f=>[f,items[f]!]))};
+    const lifecycleHashes:Record<string,string|null>=Object.create(null);
+    for(const entry of [...(spec.fileLifecycle??[])].sort((a,b)=>a.file<b.file?-1:a.file>b.file?1:0)){
+      const hash=await this.lifecycleHash(i,entry.file);
+      items[entry.file]=hash;lifecycleHashes[entry.file]=hash;
+    }
+    return {hash:digest(JSON.stringify(items)),protectedHashes:Object.fromEntries(spec.protectedFiles.map(f=>[f,items[f]!])),lifecycleHashes};
   }
   async start(sessionId:string,input:DirectSpec){
     const i=await this.identity(sessionId),spec=directSpec.parse(input);
     return this.exclusive(i,async()=>{
       const initial=await this.snapshot(i,spec);
+      for(const entry of spec.fileLifecycle??[]){
+        if((initial.lifecycleHashes[entry.file]===null)!==(entry.operation==='create'))
+          throw new Error('DIRECT_GOAL_FILE_INITIAL_STATE: '+entry.file);
+      }
       return this.store.update(i.principalId,i.sessionId,old=>{
         if(old)throw new Error('DIRECT_GOAL_SESSION_ALREADY_HAS_RUN: resume or create a new work session.');
         return {version:1,...i,runId:randomUUID(),spec,state:'active',revision:0,startedAt:now(),
@@ -110,7 +130,7 @@ export class DirectGoalController {
     let continuation=describeDirectContinuation(s,inFlight,Date.now(),turnId);
     let evidenceFreshness:'not-checked'|'current'|'stale'|'unavailable'='not-checked';
     // Status is read-only: report current readiness without silently changing durable evidence.
-    if(s.state==='active'&&!inFlight&&!s.actions.some(a=>a.status==='pending')&&s.evidence.length){
+    if(s.state==='active'&&!inFlight&&!s.actions.some(a=>a.status==='pending')&&(s.evidence.length||s.spec.fileLifecycle?.length)){
       try{
         const i=await this.identity(sessionId);
         this.check(s,i,s.runId);
@@ -119,7 +139,8 @@ export class DirectGoalController {
         if(!latest||latest.revision!==s.revision||this.active.has(key))throw new Error('DIRECT_GOAL_STATUS_RACE');
         const evidence=s.evidence.filter(e=>e.snapshot===snapshot.hash);
         evidenceFreshness=evidence.length===s.evidence.length?'current':'stale';
-        continuation=describeDirectContinuation({...s,evidence},false,Date.now(),turnId);
+        const pendingFiles=(s.spec.fileLifecycle??[]).filter(f=>(snapshot.lifecycleHashes[f.file]===null)===(f.operation==='create')).map(f=>f.file);
+        continuation=describeDirectContinuation({...s,evidence},false,Date.now(),turnId,pendingFiles);
       }catch{
         evidenceFreshness='unavailable';
         continuation={...continuation,disposition:'hold',reason:'evidence-revalidation-unavailable',actionable:false,nextTool:null,args:null,
@@ -136,11 +157,11 @@ export class DirectGoalController {
     if(s.actions.some(a=>a.status==='pending'))throw new Error('DIRECT_GOAL_PENDING_ACTION: reconcile before resuming.');
     if(Date.now()>=Date.parse(s.deadlineAt)||s.actions.length>=s.spec.maxActions)throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
   }
-  private async reserve(i:Identity,ref:GoalRef,kind:DirectAction['kind'],target:string,validate:(s:DirectState)=>void){
+  private async reserve(i:Identity,ref:GoalRef,kind:DirectAction['kind'],target:string,validate:(s:DirectState)=>void,rollbackCommit?:string){
     const actionId=randomUUID();
     const s=await this.store.update(i.principalId,i.sessionId,old=>{
       const v=this.check(old,i,ref.runId); this.assertRevision(v,ref);this.assertLease(v,ref);this.usable(v);validate(v);
-      v.actions.push({id:actionId,kind,target,startedAt:now(),status:'pending'});v.revision++;
+      v.actions.push({id:actionId,kind,target,startedAt:now(),status:'pending',...(rollbackCommit?{rollbackCommit}:{})});v.revision++;
       return v;
     });
     return {s,actionId};
@@ -158,7 +179,7 @@ export class DirectGoalController {
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>{
       const {s,actionId}=await this.reserve(i,ref,'edit',file,v=>{
-        if(!v.spec.editableFiles.includes(file))throw new Error('DIRECT_GOAL_EDIT_NOT_APPROVED');
+        if(!v.spec.editableFiles.includes(file)&&!v.spec.fileLifecycle?.some(f=>f.file===file&&f.operation==='create'))throw new Error('DIRECT_GOAL_EDIT_NOT_APPROVED');
         if(!/^[a-f0-9]{64}$/.test(expectedSha256)||!find||find===replace)throw new Error('DIRECT_GOAL_INVALID_EDIT');
         // Invalidate before side effects so a crash cannot retain old acceptance.
         v.evidence=[];
@@ -174,6 +195,46 @@ export class DirectGoalController {
         return this.finish(i,ref,actionId,{status:'uncertain',detail:concise(e)},v=>{
           v.evidence=[];v.state='interrupted';v.reason='Inspect file state after unsuccessful edit; no automatic replay.';
           v.nextAction='Inspect the worktree and explicitly acknowledge uncertain action before resuming.';
+        });
+      }
+    });
+  }
+  async mutateFile(ref:GoalRef,file:string,operation:'create'|'delete',content?:string,expectedSha256?:string){
+    assertToolScope('fs_write');
+    const i=await this.identity(ref.sessionId);
+    return this.exclusive(i,async()=>{
+      const current=this.check(await this.store.get(i.principalId,i.sessionId),i,ref.runId);
+      this.assertRevision(current,ref);this.assertLease(current,ref);this.usable(current);
+      if(!current.spec.fileLifecycle?.some(f=>f.file===file&&f.operation===operation))
+        throw new Error('DIRECT_GOAL_FILE_OPERATION_NOT_APPROVED');
+      const initial=await this.snapshot(i,current.spec,current.protectedHashes);
+      const existing=initial.lifecycleHashes[file];
+      let rollbackCommit:string|undefined;
+      if(operation==='create'){
+        if(existing!==null||content===undefined||content.includes('\0')||Buffer.byteLength(content)>65536||expectedSha256!==undefined)
+          throw new Error('DIRECT_GOAL_INVALID_CREATE');
+      }else{
+        if(content!==undefined||!expectedSha256||existing!==expectedSha256)throw new Error('DIRECT_GOAL_DELETE_HASH_MISMATCH');
+        const rollback=await this.git.rollbackBlob(i.workspace,i.worktreePath,file);
+        if(rollback.sha256!==existing)throw new Error('DIRECT_GOAL_DELETE_UNCOMMITTED_BYTES');
+        rollbackCommit=rollback.commit;
+      }
+      const {s,actionId}=await this.reserve(i,ref,operation,file,v=>{v.evidence=[];},rollbackCommit);
+      try{
+        const before=await this.snapshot(i,s.spec,s.protectedHashes);
+        if(before.hash!==initial.hash)throw new Error('DIRECT_GOAL_SNAPSHOT_CHANGED_BEFORE_FILE_OPERATION');
+        if(operation==='create')await this.files.write(i.workspace,path.join(i.worktreePath,file),content!,false);
+        else await this.files.removeIfUnchanged(i.workspace,path.join(i.worktreePath,file),expectedSha256!);
+        const after=await this.snapshot(i,s.spec,s.protectedHashes);
+        const expected=operation==='create'?digest(content!):null;
+        if(after.lifecycleHashes[file]!==expected)throw new Error('DIRECT_GOAL_FILE_POSTCONDITION');
+        return await this.finish(i,ref,actionId,{status:'succeeded',detail:operation==='create'?'Created SHA256 '+expected:'Removed; recoverable from Git commit '+rollbackCommit},v=>{
+          v.nextAction='Verify remaining planned file changes and acceptance criteria.';
+        });
+      }catch(e){
+        return this.finish(i,ref,actionId,{status:'uncertain',detail:concise(e)},v=>{
+          v.evidence=[];v.state='interrupted';v.reason='File operation outcome uncertain; inspect before explicit reconciliation.';
+          v.nextAction='Inspect the worktree; no automatic replay.';
         });
       }
     });
@@ -268,6 +329,10 @@ export class DirectGoalController {
       if(s.state!=='active'||s.actions.some(a=>a.status==='pending'))throw new Error('DIRECT_GOAL_NOT_ACTIVE');
       if(Date.now()>=Date.parse(s.deadlineAt))throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
       const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
+      for(const f of s.spec.fileLifecycle??[]){
+        if((snapshot.lifecycleHashes[f.file]===null)===(f.operation==='create'))
+          throw new Error('DIRECT_GOAL_FILE_LIFECYCLE_INCOMPLETE: '+f.file);
+      }
       for(const c of s.spec.criteria){
         const e=s.evidence.find(e=>e.criterionId===c.id&&e.snapshot===snapshot.hash);
         if(!e)throw new Error('DIRECT_GOAL_ACCEPTANCE_MISSING_OR_STALE: '+c.id);

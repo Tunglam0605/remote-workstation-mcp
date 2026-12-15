@@ -62,6 +62,21 @@ export class FilesystemAdapter {
     return { bytes, sha256: sha256(content) };
   }
 
+  // No recursive delete; caller must establish its own isolated-scope and rollback contract.
+  async removeIfUnchanged(workspace:string,relativePath:string,expectedSha256:string):Promise<{sha256:string}> {
+    this.policy.assertWrite(workspace);
+    const target=await this.paths.resolveForWrite(workspace,relativePath);
+    const actual=await this.paths.resolveExisting(workspace,relativePath);
+    if(path.relative(target,actual)!=='')throw new Error('Delete path alias forbidden.');
+    const info=await fs.lstat(target);
+    if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1||info.size>this.policy.config.filesystem.maxReadBytes)
+      throw new Error('Delete requires a bounded regular file.');
+    const content=await fs.readFile(target);
+    if(sha256(content)!==expectedSha256)throw new Error('Delete SHA-256 precondition failed.');
+    await fs.unlink(target);
+    return {sha256:expectedSha256};
+  }
+
   async patch(workspace: string, relativePath: string, find: string, replace: string, expectedOccurrences = 1, expectedSha256?: string): Promise<{ replacements: number; sha256: string }> {
     this.policy.assertWrite(workspace);
     if (!find) throw new Error('find must not be empty.');

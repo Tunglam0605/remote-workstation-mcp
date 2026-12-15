@@ -76,6 +76,9 @@ if(process.argv[2]==='--child'){
     editableFile='include/limit.h'; protectedFiles=['src/acceptance.c',buildFile,'.rwmcp/project.yaml']; testFile='src/acceptance.c';
     criteria=[{id:'compile-test',description:'Compile and execute all three assertions',workflow:'firmware.build'}];
     }
+    const lifecycle=process.env.DIRECT_TEST_FILE_LIFECYCLE==='1';
+    const fileLifecycle=lifecycle?[{file:'new.txt',operation:'create'},{file:'obsolete.txt',operation:'delete'}]:undefined;
+    if(lifecycle)await fs.writeFile(path.join(repo,'obsolete.txt'),'committed obsolete content');
     exec('git',['init','-q'],repo);exec('git',['config','core.autocrlf','false'],repo);exec('git',['add','.'],repo);
     exec('git',['-c','user.name=Direct Goal Acceptance','-c','user.email=goal-test@localhost','commit','-qm','test: seed clamp source fault'],repo);
     const policy=path.join(root,'policy.yaml'),hosts=path.join(root,'hosts.yaml');
@@ -130,14 +133,14 @@ if(process.argv[2]==='--child'){
     const init=await initialize();
     const names=new Set();let cursor;
     do{const page=await rpc('tools/list',cursor?{cursor}:{});for(const t of page.tools)names.add(t.name);cursor=page.nextCursor;}while(cursor);
-    for(const n of ['start','status','edit','verify','checkpoint','pause','resume','complete'])assert.ok(names.has('work_direct_goal_'+n),n);
+    for(const n of ['start','status','edit','file','verify','checkpoint','pause','resume','complete'])assert.ok(names.has('work_direct_goal_'+n),n);
     const {session}=await tool('work_session_create',{name:'Direct compiler smoke',workspace:'smoke',projectPath:'fixture'});
     const wt=await tool('work_session_worktree_prepare',{sessionId:session.id,workspace:'smoke',repoPath:'fixture'});
     const wtAbs=path.join(workspace,wt.worktreePath);
     if(provider==='cmake')exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
     const leased=process.env.DIRECT_TEST_TURN_LEASE==='1';
     const turnA=randomUUID(),turnB=randomUUID();
-    let start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:[editableFile],protectedFiles,criteria,maxActions:8,maxMinutes:3,...(leased?{leaseRequired:true}:{})}});
+    let start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:[editableFile],protectedFiles,criteria,maxActions:8,maxMinutes:3,...(leased?{leaseRequired:true}:{}),...(fileLifecycle?{fileLifecycle}:{})}});
     const ref={sessionId:session.id,runId:start.runId};
     if(leased){
       assert.equal(start.continuation.reason,'turn-lease-required');
@@ -145,6 +148,26 @@ if(process.argv[2]==='--child'){
       start=await tool('work_direct_goal_resume',{...ref,expectedRevision:start.revision,turnId:turnA});
       ref.turnId=turnA;
       await assert.rejects(tool('work_direct_goal_resume',{...ref,expectedRevision:start.revision,turnId:turnB}),/TURN_LEASE_HELD/);
+    }
+    let fileActions=0,rollbackCommit;
+    if(lifecycle){
+      assert.equal(start.continuation.reason,'approved-file-lifecycle-pending');
+      await assert.rejects(tool('work_direct_goal_file',{...ref,expectedRevision:start.revision,file:testFile,operation:'delete',expectedSha256:'0'.repeat(64)}),/NOT_APPROVED/);
+      const created=await tool('work_direct_goal_file',{...ref,expectedRevision:start.revision,file:'new.txt',operation:'create',content:'new approved content'});
+      assert.equal(created.actions.at(-1).status,'succeeded',JSON.stringify(created.actions.at(-1)));
+      await assert.rejects(tool('work_direct_goal_file',{...ref,expectedRevision:created.revision,file:'new.txt',operation:'create',content:'overwrite'}),/INVALID_CREATE/);
+      const obsolete=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/obsolete.txt'});
+      await fs.writeFile(path.join(wtAbs,'obsolete.txt'),'uncommitted modification');
+      const modified=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/obsolete.txt'});
+      await assert.rejects(tool('work_direct_goal_file',{...ref,expectedRevision:created.revision,file:'obsolete.txt',operation:'delete',expectedSha256:modified.sha256}),/DELETE_UNCOMMITTED_BYTES/);
+      assert.equal(await fs.readFile(path.join(wtAbs,'obsolete.txt'),'utf8'),'uncommitted modification');
+      await fs.writeFile(path.join(wtAbs,'obsolete.txt'),'committed obsolete content');
+      await assert.rejects(tool('work_direct_goal_file',{...ref,expectedRevision:created.revision,file:'obsolete.txt',operation:'delete',expectedSha256:'0'.repeat(64)}),/DELETE_HASH_MISMATCH/);
+      start=await tool('work_direct_goal_file',{...ref,expectedRevision:created.revision,file:'obsolete.txt',operation:'delete',expectedSha256:obsolete.sha256});
+      assert.equal(start.actions.at(-1).status,'succeeded',JSON.stringify(start.actions.at(-1)));
+      rollbackCommit=start.actions.at(-1).rollbackCommit;
+      assert.match(rollbackCommit,/^[a-f0-9]{40,64}$/);
+      fileActions=2;
     }
     assert.equal(start.continuation.disposition,'verify');
     assert.equal(start.continuation.trigger.serverStartsModelTurn,false);
@@ -169,7 +192,7 @@ if(process.argv[2]==='--child'){
       assert.equal(persisted.run.runId,start.runId);
       assert.equal(persisted.run.revision,paused.revision);
       assert.equal(persisted.run.deadlineAt,start.deadlineAt);
-      assert.equal(persisted.run.actions.length,2);
+      assert.equal(persisted.run.actions.length,2+fileActions);
       assert.equal(persisted.run.state,'paused');
       assert.equal(persisted.continuation.disposition,'hold');
       ref.turnId=turnB;
@@ -179,7 +202,7 @@ if(process.argv[2]==='--child'){
       assert.equal(resumed.turnLease.holder,turnB);
       await assert.rejects(tool('work_direct_goal_verify',{...ref,turnId:turnA,expectedRevision:resumed.revision,criterionId:'compile-test'}),/TURN_LEASE_REQUIRED/);
     }
-    assert.equal(resumed.runId,start.runId);assert.equal(resumed.deadlineAt,start.deadlineAt);assert.equal(resumed.actions.length,2);
+    assert.equal(resumed.runId,start.runId);assert.equal(resumed.deadlineAt,start.deadlineAt);assert.equal(resumed.actions.length,2+fileActions);
     assert.equal(resumed.continuation.disposition,'repair');
     const read=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/'+editableFile});
     // This explicit patch is supplied by the client (ChatGPT-authored test), never a worker.
@@ -203,7 +226,14 @@ if(process.argv[2]==='--child'){
     assert.equal(await fs.readFile(path.join(wtAbs,editableFile),'utf8'),good);
     assert.equal(await fs.readFile(path.join(repo,editableFile),'utf8'),bad);
     assert.equal((provider==='node'?exec(process.execPath,[path.join(wtAbs,testFile)],wtAbs):exec(path.join(wtAbs,'build',binary),[],wtAbs)).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,restartHandoffVerified:leased,dependencyGraphVerified:provider==='node',realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
+    if(lifecycle){
+      assert.equal(await fs.readFile(path.join(wtAbs,'new.txt'),'utf8'),'new approved content');
+      await assert.rejects(fs.access(path.join(wtAbs,'obsolete.txt')));
+      await assert.rejects(fs.access(path.join(repo,'new.txt')));
+      assert.equal(await fs.readFile(path.join(repo,'obsolete.txt'),'utf8'),'committed obsolete content');
+      assert.equal(exec('git',['cat-file','blob',rollbackCommit+':obsolete.txt'],wtAbs),'committed obsolete content');
+    }
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:9,fileLifecycleVerified:lifecycle,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,restartHandoffVerified:leased,dependencyGraphVerified:provider==='node',realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

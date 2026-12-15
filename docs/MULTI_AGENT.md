@@ -549,3 +549,23 @@ after status; this is not an operating-system snapshot or sandbox. Old
 independent criteria remain compatible, but older runtime schemas cannot read
 records containing dependsOn. This is a bounded verification DAG, not an
 arbitrary task planner or autonomous model scheduler.
+### Approved file lifecycle
+
+Optional immutable fileLifecycle declares at most 16 exact paths and create or
+delete intent, disjoint from editable/protected paths. At start, create targets
+must be absent, delete targets must exist, and parents must already exist.
+work_direct_goal_file requires the existing write scope and normal revision and
+lease checks. Create is exclusive, bounded UTF-8 text (64 KiB or lower policy
+limit), never overwrites, and may be patched later. Delete checks the exact
+current SHA-256 against a regular blob in the current worktree Git HEAD. It
+refuses uncommitted content, aliases, hardlinks and recursive deletion. The
+rollback commit is persisted in the pending action before unlinking; restore
+from that commit explicitly if needed. Checkout filters or CRLF bytes that
+differ from the committed blob intentionally cause refusal. Absence is hashed
+as null in the manifest; completion requires the requested final existence
+state and all fresh evidence. No raw shell or concurrent out-of-band edits are
+protected by the cooperative goal lease; OS-level TOCTOU isolation is not
+claimed. Retain Git objects needed for rollback. Old records still load; older
+runtime schemas cannot load lifecycle-enabled records. DIRECT_TEST_FILE_LIFECYCLE=1
+exercises create/delete, rejected overwrite, rejected uncommitted deletion,
+protected files, rollback commit recovery and complete via real MCP.

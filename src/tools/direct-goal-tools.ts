@@ -25,6 +25,10 @@ export function registerDirectGoalTools(server:McpServer,ctx:AppContext){
     description:'ChatGPT supplies exact source patch with expected SHA256, exactly one match and an approved worktree file. Records action before mutation, invalidates earlier verification. No AI worker.',
     inputSchema:ref.extend({file:directFile,find:z.string().min(1).max(65536),replace:z.string().max(65536),expectedSha256:z.string().regex(/^[a-f0-9]{64}$/)}),annotations:{...mutation,destructiveHint:true}
   },({sessionId,runId,expectedRevision,turnId,file,find,replace,expectedSha256})=>call('work_direct_goal_edit',sessionId,()=>ctx.directGoal.edit({sessionId,runId,expectedRevision,turnId},file,find,replace,expectedSha256),turnId));
+  server.registerTool('work_direct_goal_file',{
+    description:'Create an approved absent regular text file, or delete an approved regular file only when its exact SHA-256 matches a recoverable Git HEAD blob. No recursive deletion, overwrite or implicit scope expansion.',
+    inputSchema:ref.extend({file:directFile,operation:z.enum(['create','delete']),content:z.string().max(65536).optional(),expectedSha256:z.string().regex(/^[a-f0-9]{64}$/).optional()}),annotations:{...mutation,destructiveHint:true}
+  },({sessionId,runId,expectedRevision,turnId,file,operation,content,expectedSha256})=>call('work_direct_goal_file',sessionId,()=>ctx.directGoal.mutateFile({sessionId,runId,expectedRevision,turnId},file,operation,content,expectedSha256),turnId));
   server.registerTool('work_direct_goal_verify',{
     description:'Run an approved typed software build/test criterion in the isolated worktree; persist actual Workflow Run and file-manifest evidence. Environment/policy/unknown failures block; source failures return a next action for ChatGPT. No flash, deploy, shell or external AI worker.',
     inputSchema:ref.extend({criterionId:z.string().min(1).max(64)}),annotations:{...mutation,destructiveHint:true}

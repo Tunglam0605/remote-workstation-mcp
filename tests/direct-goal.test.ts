@@ -10,13 +10,14 @@ import { classifyDirectFailure } from '../src/direct-goal-failure.js';
 import { requiredScopeForTool } from '../src/security/request-principal.js';
 
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
-async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}]){
+async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpec['criteria']=[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],fileLifecycle?:DirectSpec['fileLifecycle']){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'direct-goal-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const repo=path.join(root,'repo'),wt=path.join(root,'wt');
   await fs.mkdir(repo);await fs.mkdir(wt);
   await fs.writeFile(path.join(wt,'source.c'),'bad');
   await fs.writeFile(path.join(wt,'test.c'),'assertion');
+  if(fileLifecycle?.some(f=>f.operation==='delete'))await fs.writeFile(path.join(wt,'obsolete.c'),'committed');
   const sessionId=randomUUID(), principalId='owner';
   const store=new DirectGoalStore(path.join(root,'state'));
   const records=new Map<string,any>();
@@ -26,6 +27,14 @@ async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpe
   const paths={resolveExisting:async(_w:string,p:string)=>fs.realpath(path.resolve(root,p))};
   const files={
     read:async(_w:string,p:string)=>{const content=await fs.readFile(path.resolve(root,p),'utf8');return {content,sha256:sha(content),bytes:content.length};},
+    write:async(_w:string,p:string,content:string,overwrite:boolean)=>{
+      assert.equal(overwrite,false);await fs.writeFile(path.resolve(root,p),content,{flag:'wx'});
+      return {bytes:Buffer.byteLength(content),sha256:sha(content)};
+    },
+    removeIfUnchanged:async(_w:string,p:string,expected:string)=>{
+      const f=path.resolve(root,p);assert.equal(sha(await fs.readFile(f,'utf8')),expected);
+      await fs.unlink(f);return {sha256:expected};
+    },
     patch:async(_w:string,p:string,find:string,replace:string,n:number,expected:string)=>{
       const f=path.resolve(root,p),current=await fs.readFile(f,'utf8');assert.equal(sha(current),expected);assert.equal(current.split(find).length-1,n);
       const next=current.replace(find,replace);await fs.writeFile(f,next);return {replacements:n,sha256:sha(next)};
@@ -41,8 +50,9 @@ async function fixture(t:test.TestContext,leaseRequired?:true,criteria:DirectSpe
     records.set(id,r);return {status,workflowRun:r,steps:good?[]:[failure]};
   }};
   const runs={get:async(id:string)=>{const r=records.get(id);if(!r)throw new Error('missing');return r;}};
-  const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs);
-  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria,maxActions:8,maxMinutes:5,leaseRequired});
+  const git={rollbackBlob:async()=>({commit:'a'.repeat(40),sha256:sha('committed')})};
+  const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs,git);
+  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria,maxActions:8,maxMinutes:5,leaseRequired,fileLifecycle});
   const start=await goal.start(sessionId,spec);
   return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;},setWorkflowHook:(hook:()=>Promise<void>)=>{workflowHook=hook;}};
 }
@@ -66,7 +76,7 @@ test('environment failure blocks and cannot dispatch a repair, all tool scopes r
   const f=await fixture(t);f.setFailure({error:'PlatformIO Core CLI is unavailable.'});
   const s=await f.goal.verify(f.ref,'build');assert.equal(s.state,'blocked');assert.equal(s.actions[0]?.failure,'environment');
   await assert.rejects(f.goal.edit(f.ref,'source.c','bad','good',sha('bad')),/NOT_ACTIVE/);
-  for(const name of ['start','status','edit','verify','checkpoint','pause','resume','complete'])assert.ok(requiredScopeForTool('work_direct_goal_'+name));
+  for(const name of ['start','status','edit','file','verify','checkpoint','pause','resume','complete'])assert.ok(requiredScopeForTool('work_direct_goal_'+name));
 });
 
 test('stale evidence and protected file changes refuse completion',async t=>{
@@ -293,4 +303,34 @@ test('prerequisite reservation invalidates dependent evidence before workflow si
   }finally{release();}
   const result=await verification;
   assert.deepEqual(result.evidence.map(e=>e.criterionId),['build']);
+});
+test('file lifecycle limits create and delete to explicit manifest, durable rollback and current bytes',async t=>{
+  const f=await fixture(t,undefined,undefined,[{file:'new.c',operation:'create'},{file:'obsolete.c',operation:'delete'}]);
+  assert.equal((await f.goal.status(f.ref.sessionId)).continuation?.reason,'approved-file-lifecycle-pending');
+  await assert.rejects(f.goal.mutateFile(f.ref,'test.c','delete',undefined,sha('assertion')),/NOT_APPROVED/);
+  await assert.rejects(f.goal.mutateFile(f.ref,'new.c','create','bad\0data'),/INVALID_CREATE/);
+  await f.goal.edit(f.ref,'source.c','bad','good',sha('bad'));
+  await f.goal.verify(f.ref,'build');
+  await assert.rejects(f.goal.complete(f.ref),/FILE_LIFECYCLE_INCOMPLETE/);
+  await fs.writeFile(path.join(f.wt,'obsolete.c'),'modified');
+  await assert.rejects(f.goal.mutateFile(f.ref,'obsolete.c','delete',undefined,sha('modified')),/UNCOMMITTED_BYTES/);
+  await fs.writeFile(path.join(f.wt,'obsolete.c'),'committed');
+  const created=await f.goal.mutateFile(f.ref,'new.c','create','new content');
+  assert.equal(created.actions.at(-1)?.kind,'create');
+  assert.equal(created.evidence.length,0);
+  await assert.rejects(f.goal.mutateFile(f.ref,'new.c','create','overwrite'),/INVALID_CREATE/);
+  const removed=await f.goal.mutateFile(f.ref,'obsolete.c','delete',undefined,sha('committed'));
+  assert.equal(removed.actions.at(-1)?.rollbackCommit,'a'.repeat(40));
+  assert.equal(await fs.readFile(path.join(f.wt,'new.c'),'utf8'),'new content');
+  await assert.rejects(fs.access(path.join(f.wt,'obsolete.c')));
+  await f.goal.verify(f.ref,'build');
+  assert.equal((await f.goal.complete(f.ref)).state,'completed');
+});
+
+test('file lifecycle rejects aliases and conflicting approved paths',()=>{
+  const base={objective:'create',editableFiles:[],protectedFiles:['test.c'],criteria:[{id:'b',description:'b',workflow:'firmware.build'}]};
+  assert.equal(directSpec.safeParse(base).success,false);
+  assert.equal(directSpec.safeParse({...base,fileLifecycle:[{file:'new.c',operation:'create'}]}).success,true);
+  assert.equal(directSpec.safeParse({...base,fileLifecycle:[{file:'test.c',operation:'delete'}]}).success,false);
+  assert.equal(directSpec.safeParse({...base,fileLifecycle:[{file:'new.c',operation:'create'},{file:'new.c/child',operation:'create'}]}).success,false);
 });

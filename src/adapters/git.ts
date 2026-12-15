@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { PolicyEngine } from '../policy.js';
@@ -80,6 +81,20 @@ export class GitAdapter {
       const [hash = '', shortHash = '', author = '', date = '', ...subjectParts] = line.split('\t');
       return { hash, shortHash, author, date, subject: subjectParts.join('\t') };
     });
+  }
+
+  // Return only provenance, not committed file content. Exact bytes must be recoverable.
+  async rollbackBlob(workspace:string, repoPath:string, file:string):Promise<{commit:string;sha256:string}> {
+    const commit=await this.resolveCommit(workspace,repoPath,'HEAD');
+    const entry=await this.run(workspace,repoPath,['--literal-pathspecs','ls-tree','-z',commit,'--',file]);
+    const match=/^100(?:644|755) blob ([a-f0-9]{40,64})\t([^\0]+)\0$/.exec(entry);
+    if(!match||match[2]!==file)throw new Error('DIRECT_GOAL_DELETE_NO_REGULAR_GIT_BLOB');
+    const cwd=await this.repoPath(workspace,repoPath);
+    const {stdout}=await execFileAsync('git',['cat-file','blob',match[1]!],{
+      cwd,env:buildSafeEnvironment(this.policy.config.process.inheritEnv),encoding:'buffer',
+      maxBuffer:this.policy.config.filesystem.maxReadBytes,timeout:30000,windowsHide:true
+    });
+    return {commit,sha256:createHash('sha256').update(stdout).digest('hex')};
   }
 
   async branches(workspace: string, repoPath = '.'): Promise<GitBranchEntry[]> {

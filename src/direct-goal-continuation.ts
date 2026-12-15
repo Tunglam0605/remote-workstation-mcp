@@ -4,12 +4,13 @@ import { dependenciesSatisfied } from './direct-goal-graph.js';
 export type ContinuationDisposition =
   'verify' | 'repair' | 'complete' | 'hold' | 'stop';
 
-export function describeDirectContinuation(state: DirectState, inFlight = false, nowMs = Date.now(), turnId?:string) {
+export function describeDirectContinuation(state: DirectState, inFlight = false, nowMs = Date.now(), turnId?:string, observedPendingFiles?:string[]) {
   const remainingActions = state.spec.maxActions - state.actions.length;
   const pending = state.actions.some(action => action.status === 'pending');
   const missingCriteria = state.spec.criteria.filter(c =>
     !state.evidence.some(e => e.criterionId === c.id)).map(c => c.id);
   const readyCriteria=state.spec.criteria.filter(c=>missingCriteria.includes(c.id)&&dependenciesSatisfied(c,state.evidence)).map(c=>c.id);
+  const pendingFiles=observedPendingFiles??(state.spec.fileLifecycle??[]).filter(f=>!state.actions.some(a=>a.kind===f.operation&&a.target===f.file&&(a.status==='succeeded'||a.status==='uncertain'))).map(f=>f.file);
   const last = [...state.actions].reverse().find(a => a.kind !== 'checkpoint');
   const leaseActive=Boolean(state.turnLease&&nowMs<Date.parse(state.turnLease.expiresAt));
   const leaseOwned=Boolean(leaseActive&&turnId&&state.turnLease?.holder===turnId);
@@ -28,10 +29,12 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
   } else if (pending || inFlight || state.state !== 'active') {
     disposition = 'hold';
     reason = pending ? (inFlight ? 'action-in-flight' : 'reconcile-pending-action') : inFlight ? 'action-in-flight' : state.state;
-  } else if (remainingActions <= 0 && missingCriteria.length) {
+  } else if (remainingActions <= 0 && (missingCriteria.length||pendingFiles.length)) {
     disposition = 'stop'; reason = 'action-budget-exhausted';
   } else if (state.spec.leaseRequired&&!leaseOwned) {
     disposition='hold'; reason=leaseActive?'turn-lease-held':'turn-lease-required';
+  } else if (pendingFiles.length) {
+    disposition='repair';reason='approved-file-lifecycle-pending';
   } else if (!missingCriteria.length) {
     // Complete performs a fresh manifest/evidence check; not a success claim.
     disposition = 'complete'; reason = 'all-recorded-criteria-have-evidence';
@@ -47,7 +50,7 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
   const actionable = disposition === 'verify' || disposition === 'repair' || disposition === 'complete';
   return {
     version: 1 as const, disposition, reason, actionable, remainingActions,
-    deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria, readyCriteria,
+    deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria, readyCriteria, pendingFiles,
     nextTool, args,
     lease:{required:Boolean(state.spec.leaseRequired),active:leaseActive,owned:leaseOwned,
       expiresAt:state.turnLease?.expiresAt??null},

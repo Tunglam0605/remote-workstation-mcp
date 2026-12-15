@@ -22,14 +22,18 @@ export const directCriterion = z.object({
 }).strict();
 export const directSpec = z.object({
   objective: z.string().min(1).max(2048),
-  editableFiles: z.array(directFile).min(1).max(64),
+  editableFiles: z.array(directFile).max(64),
+  fileLifecycle: z.array(z.object({file:directFile,operation:z.enum(['create','delete'])}).strict()).max(16).optional(),
   protectedFiles: z.array(directFile).min(1).max(64),
   criteria: z.array(directCriterion).min(1).max(16),
   maxActions: z.number().int().min(1).max(128).default(32),
   maxMinutes: z.number().int().min(1).max(240).default(60),
   leaseRequired: z.literal(true).optional()
 }).strict().superRefine((v, ctx) => {
-  const files = [...v.editableFiles, ...v.protectedFiles].map(p => p.toLowerCase());
+  const files = [...v.editableFiles,...v.protectedFiles,...(v.fileLifecycle??[]).map(f=>f.file)].map(p=>p.toLowerCase());
+  if(!v.editableFiles.length&&!v.fileLifecycle?.length)ctx.addIssue({code:'custom',message:'No approved mutable file.'});
+  if(files.some(p=>files.some(other=>other!==p&&other.startsWith(p+'/'))))
+    ctx.addIssue({code:'custom',message:'File path conflicts with a parent path.'});
   if (new Set(files).size !== files.length || new Set(v.criteria.map(c => c.id)).size !== v.criteria.length)
     ctx.addIssue({code:'custom', message:'Duplicate file or criterion.'});
   const dependencyError=graphError(v.criteria);
@@ -40,12 +44,12 @@ export const directSpec = z.object({
 });
 export type DirectSpec = z.infer<typeof directSpec>;
 const action = z.object({
-  id: z.uuid(), kind: z.enum(['edit','verify','checkpoint']), target: z.string().max(512),
+  id: z.uuid(), kind: z.enum(['edit','verify','checkpoint','create','delete']), target: z.string().max(512),
   startedAt: z.iso.datetime(), endedAt: z.iso.datetime().optional(),
   status: z.enum(['pending','succeeded','failed','uncertain']),
   detail: z.string().max(2048).optional(),
   failure: z.enum(['source','environment','policy','unknown']).optional(),
-  workflowRunId: z.uuid().optional(), snapshot: hash.optional()
+  workflowRunId: z.uuid().optional(), snapshot: hash.optional(), rollbackCommit:z.string().regex(/^[a-f0-9]{40,64}$/).optional()
 }).strict();
 const evidence = z.object({criterionId:z.string(), workflowRunId:z.uuid(), snapshot:hash, actionId:z.uuid()}).strict();
 export const directState = z.object({
@@ -64,6 +68,8 @@ export const directState = z.object({
        Date.parse(v.turnLease.expiresAt)<Date.parse(v.startedAt) ||
        v.state==='completed' || v.state==='paused')) ||
      new Set(v.actions.map(a=>a.id)).size!==v.actions.length ||
+     v.actions.some(a=>(a.kind==='create'||a.kind==='delete')&&
+       (!v.spec.fileLifecycle?.some(f=>f.file===a.target&&f.operation===a.kind)||(a.kind==='delete'&&!a.rollbackCommit))) ||
      new Set(v.evidence.map(e=>e.criterionId)).size!==v.evidence.length ||
      v.spec.protectedFiles.some(f=>!v.protectedHashes[f]) ||
      !validEvidenceOrder(v.spec.criteria,v.evidence,v.actions.map(a=>a.id)) ||

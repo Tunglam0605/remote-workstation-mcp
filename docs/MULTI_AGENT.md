@@ -619,3 +619,17 @@ cover displayed records only; corrupt records and truncation are reported.
 The monitor never exposes resume arguments or lease-holder IDs and never
 dispatches, resumes or edits a goal. Recorded readiness does not establish
 live manifest freshness or in-flight work: re-read MCP status before acting.
+### Bounded dynamic verification planning
+
+A leased active goal may revise its existing verification DAG through the
+optional checkpoint plan. The order must be a permutation of all approved
+criterion IDs; addDependencies may add at most eight new edges per revision.
+No criterion, workflow, file approval, objective, deadline or action cap may
+be removed or replaced. A cyclic, duplicate, stale or unaffordable revision
+is rejected without consuming an action. The controller revalidates the
+protected manifest and invalidates evidence for affected criteria and their
+downstream dependents, retaining current unaffected evidence. Reordering
+alone retains current evidence. The revision costs one checkpoint action and
+records old/new plan digests. The remaining-budget check is a lower bound,
+not a prediction of repair cost. Existing checkpoints are unchanged.
+Only the client decides and requests revisions; no model is invoked.

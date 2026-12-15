@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DirectGoalStore, directSpec, type DirectState, type DirectSpec, type DirectAction } from './direct-goal-store.js';
 import { describeDirectFailure } from './direct-goal-failure.js';
 import { describeDirectContinuation } from './direct-goal-continuation.js';
-import { dependenciesSatisfied, dependentClosure } from './direct-goal-graph.js';
+import { dependenciesSatisfied, dependentClosure, reviseCriterionGraph, type PlanRevision } from './direct-goal-graph.js';
 import { assertToolScope } from './security/request-principal.js';
 import type { WorkSessionStore } from './work-session.js';
 import type { WorktreeManager } from './worktree-manager.js';
@@ -296,11 +296,28 @@ export class DirectGoalController {
       }
     });
   }
-  async checkpoint(ref:GoalRef,nextAction:string,releaseLease=false){
+  async checkpoint(ref:GoalRef,nextAction:string,releaseLease=false,plan?:PlanRevision){
+    if(plan!==undefined)assertToolScope('work_direct_goal_checkpoint');
     const i=await this.identity(ref.sessionId);
-    return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
+    return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
       const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.assertLease(s,ref);this.usable(s);
-      s.actions.push({id:randomUUID(),kind:'checkpoint',target:'context',status:'succeeded',startedAt:now(),endedAt:now()});
+      let target='context',detail:string|undefined;
+      if(plan!==undefined){
+        if(!s.spec.leaseRequired)throw new Error('DIRECT_GOAL_PLAN_LEASE_REQUIRED');
+        const revised=reviseCriterionGraph(s.spec.criteria,plan);
+        const spec=directSpec.parse({...s.spec,criteria:revised.criteria});
+        const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
+        const evidence=s.evidence.filter(e=>e.snapshot===snapshot.hash&&!revised.invalidated.has(e.criterionId));
+        const pendingFiles=(s.spec.fileLifecycle??[]).filter(f=>(snapshot.lifecycleHashes[f.file]===null)===(f.operation==='create')).length;
+        const minimum=1+spec.criteria.length-evidence.length+pendingFiles;
+        this.assertLease(s,ref);this.usable(s);
+        if(s.spec.maxActions-s.actions.length<minimum)throw new Error('DIRECT_GOAL_PLAN_BUDGET: insufficient remaining actions for acceptance.');
+        target='plan-revision';
+        detail=JSON.stringify({before:digest(JSON.stringify(s.spec.criteria)),after:digest(JSON.stringify(spec.criteria)),
+          invalidated:s.evidence.length-evidence.length,minimumRemainingAfterRevision:minimum-1});
+        s.spec=spec;s.evidence=evidence;
+      }
+      s.actions.push({id:randomUUID(),kind:'checkpoint',target,status:'succeeded',startedAt:now(),endedAt:now(),...(detail?{detail}:{})});
       s.nextAction=nextAction;if(releaseLease)delete s.turnLease;s.revision++;return s;
     }));
   }

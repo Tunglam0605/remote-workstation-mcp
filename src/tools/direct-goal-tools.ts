@@ -34,9 +34,12 @@ export function registerDirectGoalTools(server:McpServer,ctx:AppContext){
     inputSchema:ref.extend({criterionId:z.string().min(1).max(64)}),annotations:{...mutation,destructiveHint:true}
   },({sessionId,runId,expectedRevision,turnId,criterionId})=>call('work_direct_goal_verify',sessionId,()=>ctx.directGoal.verify({sessionId,runId,expectedRevision,turnId},criterionId),turnId));
   server.registerTool('work_direct_goal_checkpoint',{
-    description:'Persist a bounded next action; optional releaseLease hands off to a later turn. Counts against goal action budget.',
-    inputSchema:ref.extend({nextAction:z.string().min(1).max(1024),releaseLease:z.boolean().default(false)}),annotations:mutation
-  },({sessionId,runId,expectedRevision,turnId,nextAction,releaseLease})=>call('work_direct_goal_checkpoint',sessionId,()=>ctx.directGoal.checkpoint({sessionId,runId,expectedRevision,turnId},nextAction,releaseLease),turnId));
+    description:'Persist a bounded next action; optional releaseLease hands off to a later turn. Optional plan reorders existing approved criteria and adds prerequisite edges only. Requires active lease, revalidates manifest and invalidates affected evidence. Counts against original action budget.',
+    inputSchema:ref.extend({nextAction:z.string().min(1).max(1024),releaseLease:z.boolean().default(false),
+      plan:z.object({order:z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)).min(1).max(16).optional(),
+        addDependencies:z.array(z.object({criterionId:z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+          dependsOn:z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)}).strict()).max(8).optional()}).strict().optional()}),annotations:mutation
+  },({sessionId,runId,expectedRevision,turnId,nextAction,releaseLease,plan})=>call('work_direct_goal_checkpoint',sessionId,()=>ctx.directGoal.checkpoint({sessionId,runId,expectedRevision,turnId},nextAction,releaseLease,plan),turnId));
   server.registerTool('work_direct_goal_pause',{
     description:'Pause at an action boundary. Does not cancel active verification.',
     inputSchema:ref,annotations:mutation

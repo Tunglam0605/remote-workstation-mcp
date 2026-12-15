@@ -50,3 +50,39 @@ export function validEvidenceOrder(nodes: readonly CriterionNode[], evidence: re
         actionIds.indexOf(d.actionId) >= 0 && actionIds.indexOf(d.actionId) < at)));
   });
 }
+
+export type PlanRevision = {
+  order?: string[];
+  addDependencies?: { criterionId: string; dependsOn: string }[];
+};
+
+// Existing criteria remain mandatory; only priority and additional prerequisites may change.
+export function reviseCriterionGraph<T extends CriterionNode>(nodes: readonly T[], plan: PlanRevision) {
+  const reject = (reason: string): never => { throw new Error('DIRECT_GOAL_PLAN_INVALID: '+reason); };
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan) ||
+      Object.keys(plan).some(k => k !== 'order' && k !== 'addDependencies')) reject('Unsupported revision field.');
+  const ids = new Set(nodes.map(n => n.id));
+  const order = plan.order ?? nodes.map(n => n.id);
+  const edges = plan.addDependencies ?? [];
+  if (!Array.isArray(order) || order.length !== nodes.length || new Set(order).size !== ids.size ||
+      order.some(id => !ids.has(id))) reject('Order must contain each existing criterion exactly once.');
+  if (!Array.isArray(edges) || edges.length > 8) reject('At most eight new dependencies per revision.');
+  const criteria: T[] = order.map(id => ({...nodes.find(n => n.id === id)!}));
+  const changed = new Set<string>();
+  for (const edge of edges) {
+    if (!edge || typeof edge !== 'object' || Object.keys(edge).some(k => k !== 'criterionId' && k !== 'dependsOn') ||
+        !ids.has(edge.criterionId) || !ids.has(edge.dependsOn)) reject('Unknown dependency endpoint.');
+    const index = criteria.findIndex(n => n.id === edge.criterionId);
+    const node = criteria[index]!;
+    if ((node.dependsOn ?? []).includes(edge.dependsOn)) reject('Dependency already exists.');
+    if ((node.dependsOn?.length ?? 0) >= 15) reject('Dependency limit exceeded.');
+    criteria[index] = {...node, dependsOn: [...(node.dependsOn ?? []), edge.dependsOn]};
+    changed.add(node.id);
+  }
+  const error = graphError(criteria);
+  if (error) reject(error);
+  if (!changed.size && order.every((id,i) => id === nodes[i]?.id)) reject('No plan change.');
+  const invalidated = new Set<string>();
+  for (const id of changed) for (const dep of dependentClosure(criteria,id)) invalidated.add(dep);
+  return {criteria, invalidated};
+}

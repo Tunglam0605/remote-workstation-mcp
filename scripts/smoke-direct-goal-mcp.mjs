@@ -114,32 +114,43 @@ if(process.argv[2]==='--child'){
     if(provider==='cmake')exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
     const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:[editableFile],protectedFiles,criteria,maxActions:8,maxMinutes:3}});
     const ref={sessionId:session.id,runId:start.runId};
-    await assert.rejects(tool('work_direct_goal_complete',ref),/ACCEPTANCE_MISSING/);
-    const failed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
+    assert.equal(start.continuation.disposition,'verify');
+    assert.equal(start.continuation.trigger.serverStartsModelTurn,false);
+    assert.equal(start.continuation.nextTool,'work_direct_goal_verify');
+    await assert.rejects(tool('work_direct_goal_complete',{...ref,expectedRevision:start.revision}),/ACCEPTANCE_MISSING/);
+    const failed=await tool(start.continuation.nextTool,start.continuation.args);
     assert.equal(failed.state,'active',JSON.stringify(failed.actions.at(-1)));assert.equal(failed.actions.at(-1).failure,'source');
-    await tool('work_direct_goal_checkpoint',{...ref,nextAction:'Repair upper-bound branch only'});
-    await tool('work_direct_goal_pause',ref);
-    const resumed=await tool('work_direct_goal_resume',ref);
+    assert.equal(failed.continuation.disposition,'repair');
+    await assert.rejects(tool('work_direct_goal_verify',{...ref,expectedRevision:start.revision,criterionId:'compile-test'}),/STALE_REVISION/);
+    const checkpoint=await tool('work_direct_goal_checkpoint',{...ref,expectedRevision:failed.revision,nextAction:'Repair upper-bound branch only'});
+    const paused=await tool('work_direct_goal_pause',{...ref,expectedRevision:checkpoint.revision});
+    assert.equal(paused.continuation.disposition,'hold');
+    const resumed=await tool('work_direct_goal_resume',{...ref,expectedRevision:paused.revision});
     assert.equal(resumed.runId,start.runId);assert.equal(resumed.deadlineAt,start.deadlineAt);assert.equal(resumed.actions.length,2);
+    assert.equal(resumed.continuation.disposition,'repair');
     const read=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/'+editableFile});
     // This explicit patch is supplied by the client (ChatGPT-authored test), never a worker.
-    const edited=await tool('work_direct_goal_edit',{...ref,file:editableFile,find:provider==='node'?'value>high?low':'> (hi) ? (lo)',replace:provider==='node'?'value>high?high':'> (hi) ? (hi)',expectedSha256:read.sha256});
+    const edited=await tool('work_direct_goal_edit',{...ref,expectedRevision:resumed.revision,file:editableFile,find:provider==='node'?'value>high?low':'> (hi) ? (lo)',replace:provider==='node'?'value>high?high':'> (hi) ? (hi)',expectedSha256:read.sha256});
     assert.equal(edited.actions.at(-1).status,'succeeded',JSON.stringify(edited.actions.at(-1)));
-    const passed=await tool('work_direct_goal_verify',{...ref,criterionId:'compile-test'});
-    assert.equal(passed.actions.at(-1).status,'succeeded',JSON.stringify(passed.actions.at(-1)));
-    for(const c of criteria.slice(1)){
-      const checked=await tool('work_direct_goal_verify',{...ref,criterionId:c.id});
-      assert.equal(checked.actions.at(-1).status,'succeeded',JSON.stringify(checked.actions.at(-1)));
+    let passed=edited;
+    for(const c of criteria){
+      assert.equal(passed.continuation.nextTool,'work_direct_goal_verify');
+      assert.equal(passed.continuation.args.criterionId,c.id);
+      passed=await tool(passed.continuation.nextTool,passed.continuation.args);
+      assert.equal(passed.actions.at(-1).status,'succeeded',JSON.stringify(passed.actions.at(-1)));
     }
-    const done=await tool('work_direct_goal_complete',ref);
+    assert.equal(passed.continuation.disposition,'complete');
+    const done=await tool(passed.continuation.nextTool,passed.continuation.args);
     assert.equal(done.state,'completed');assert.equal(done.evidence.length,criteria.length);
+    assert.equal(done.continuation.disposition,'stop');
     const status=await tool('work_direct_goal_status',{sessionId:session.id});
     assert.equal(status.run.state,'completed');
+    assert.equal(status.continuation.disposition,'stop');
     assert.equal(await fs.readFile(path.join(wtAbs,testFile),'utf8'),tests);
     assert.equal(await fs.readFile(path.join(wtAbs,editableFile),'utf8'),good);
     assert.equal(await fs.readFile(path.join(repo,editableFile),'utf8'),bad);
     assert.equal((provider==='node'?exec(process.execPath,[path.join(wtAbs,testFile)],wtAbs):exec(path.join(wtAbs,'build',binary),[],wtAbs)).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

@@ -513,3 +513,22 @@ fresh evidence/manifest validation. The server does not dispatch an AI model,
 schedule browser activity, or promise another ChatGPT turn. Official client-side
 scheduling or a supported trigger is a separate integration boundary; a scheduled
 turn must honor owner authorization, connector availability and all goal budgets.
+
+### Cross-turn execution lease (opt-in)
+
+Set leaseRequired: true in a new Direct Goal spec. Each ChatGPT turn supplies a
+fresh UUID as turnId and the observed expectedRevision, then explicitly resumes
+to claim a lease bounded to five minutes or the original deadline, whichever
+comes first. The current holder may renew via resume; another holder must wait
+until expiry or an explicit checkpoint release (releaseLease: true) or pause.
+All leased mutations require the matching turnId and revision. The ID is a
+cooperative coordination label, not an authorization secret. Existing owner
+authentication and policy still apply. A pending or uncertain action is never
+automatically replayed after expiry/restart. Explicit reconciliation is needed.
+Completion releases the lease. A read-only status call without a matching turnId
+does not suggest an executable mutation for a leased goal. This protects clients
+sharing one server runtime and its serialized store; it is not a distributed
+lock for multiple independent server processes or a restriction on raw shell.
+Older runtime schemas cannot read lease-enabled records, so keep their state
+separate during rollback. DIRECT_TEST_TURN_LEASE=1 exercises the optional lease
+over actual MCP tool calls in the compiler/Node smoke.

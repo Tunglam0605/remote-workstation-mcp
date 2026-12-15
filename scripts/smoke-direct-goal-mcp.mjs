@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import readline from 'node:readline';
+import { randomUUID } from 'node:crypto';
 
 const script=fileURLToPath(import.meta.url);
 const runtime=path.resolve(process.argv[3]??path.join(path.dirname(script),'..'));
@@ -112,8 +113,17 @@ if(process.argv[2]==='--child'){
     const wt=await tool('work_session_worktree_prepare',{sessionId:session.id,workspace:'smoke',repoPath:'fixture'});
     const wtAbs=path.join(workspace,wt.worktreePath);
     if(provider==='cmake')exec(cmake,['-S',wtAbs,'-B',path.join(wtAbs,'build'),'-G','Ninja','-DCMAKE_MAKE_PROGRAM='+ninja,'-DCMAKE_C_COMPILER='+gcc],wtAbs);
-    const start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:[editableFile],protectedFiles,criteria,maxActions:8,maxMinutes:3}});
+    const leased=process.env.DIRECT_TEST_TURN_LEASE==='1';
+    const turnA=randomUUID(),turnB=randomUUID();
+    let start=await tool('work_direct_goal_start',{sessionId:session.id,spec:{objective:'Correct clamp upper bound and retain immutable compile/run assertions',editableFiles:[editableFile],protectedFiles,criteria,maxActions:8,maxMinutes:3,...(leased?{leaseRequired:true}:{})}});
     const ref={sessionId:session.id,runId:start.runId};
+    if(leased){
+      assert.equal(start.continuation.reason,'turn-lease-required');
+      await assert.rejects(tool('work_direct_goal_verify',{...ref,expectedRevision:start.revision,criterionId:'compile-test'}),/TURN_LEASE_REQUIRED/);
+      start=await tool('work_direct_goal_resume',{...ref,expectedRevision:start.revision,turnId:turnA});
+      ref.turnId=turnA;
+      await assert.rejects(tool('work_direct_goal_resume',{...ref,expectedRevision:start.revision,turnId:turnB}),/TURN_LEASE_HELD/);
+    }
     assert.equal(start.continuation.disposition,'verify');
     assert.equal(start.continuation.trigger.serverStartsModelTurn,false);
     assert.equal(start.continuation.nextTool,'work_direct_goal_verify');
@@ -125,7 +135,12 @@ if(process.argv[2]==='--child'){
     const checkpoint=await tool('work_direct_goal_checkpoint',{...ref,expectedRevision:failed.revision,nextAction:'Repair upper-bound branch only'});
     const paused=await tool('work_direct_goal_pause',{...ref,expectedRevision:checkpoint.revision});
     assert.equal(paused.continuation.disposition,'hold');
+    if(leased)ref.turnId=turnB;
     const resumed=await tool('work_direct_goal_resume',{...ref,expectedRevision:paused.revision});
+    if(leased){
+      assert.equal(resumed.turnLease.holder,turnB);
+      await assert.rejects(tool('work_direct_goal_verify',{...ref,turnId:turnA,expectedRevision:resumed.revision,criterionId:'compile-test'}),/TURN_LEASE_REQUIRED/);
+    }
     assert.equal(resumed.runId,start.runId);assert.equal(resumed.deadlineAt,start.deadlineAt);assert.equal(resumed.actions.length,2);
     assert.equal(resumed.continuation.disposition,'repair');
     const read=await tool('fs_read',{workspace:'smoke',path:wt.worktreePath+'/'+editableFile});
@@ -150,7 +165,7 @@ if(process.argv[2]==='--child'){
     assert.equal(await fs.readFile(path.join(wtAbs,editableFile),'utf8'),good);
     assert.equal(await fs.readFile(path.join(repo,editableFile),'utf8'),bad);
     assert.equal((provider==='node'?exec(process.execPath,[path.join(wtAbs,testFile)],wtAbs):exec(path.join(wtAbs,'build',binary),[],wtAbs)).trim(),'CLAMP_ASSERTIONS_3_PASS');
-    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
+    console.log(JSON.stringify({ok:true,server:init.serverInfo,protocol:init.protocolVersion,directTools:8,platform:process.platform,provider,runId:done.runId,state:done.state,actions:done.actions.map(a=>({kind:a.kind,status:a.status,failure:a.failure,workflowRunId:a.workflowRunId})),assertions:3,originalUnchanged:true,protectedFilesUnchanged:true,deadlinePreserved:true,workerDispatches:0,clientSuppliedPatch:true,continuationWireVerified:true,turnLeaseVerified:leased,realCompiler:provider!=='node',realNodeScripts:provider==='node',criteria:criteria.length},null,2));
   }finally{
     if(proc){proc.stdin.end();const exited=new Promise(r=>proc.once('exit',r));proc.kill();await Promise.race([exited,sleep(1500)]);}
     await fs.rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});

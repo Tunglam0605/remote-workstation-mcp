@@ -13,7 +13,8 @@ import type { EngineeringWorkflowExecutionService } from './engineering-workflow
 import type { WorkflowRunStore } from './workflow-run-store.js';
 
 type Identity = { principalId:string; sessionId:string; workspace:string; worktreePath:string };
-type GoalRef = { sessionId:string; runId:string; expectedRevision?:number };
+type GoalRef = { sessionId:string; runId:string; expectedRevision?:number; turnId?:string };
+const TURN_LEASE_MS = 300_000;
 const digest=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const now=()=>new Date().toISOString();
 const concise=(v:unknown)=>String(v).replace(/(?:bearer\s+|(?:token|password|api[_-]?key|secret)\s*[:=]\s*)[^\s,;]+/gi,'[redacted]').slice(0,2048);
@@ -45,8 +46,27 @@ export class DirectGoalController {
     return s;
   }
   private assertRevision(s:DirectState,ref:GoalRef){
+    if(s.spec.leaseRequired && ref.expectedRevision===undefined)
+      throw new Error('DIRECT_GOAL_REVISION_REQUIRED');
     if(ref.expectedRevision!==undefined&&ref.expectedRevision!==s.revision)
       throw new Error('DIRECT_GOAL_STALE_REVISION: read status before another action.');
+  }
+  // Lease điều phối các lượt client trong một runtime; không thay thế xác thực chủ sở hữu.
+  private assertLease(s:DirectState,ref:GoalRef){
+    if(!s.spec.leaseRequired)return;
+    if(!ref.turnId||s.turnLease?.holder!==ref.turnId||Date.now()>=Date.parse(s.turnLease.expiresAt))
+      throw new Error('DIRECT_GOAL_TURN_LEASE_REQUIRED: acquire or renew using resume.');
+  }
+  private claimLease(s:DirectState,ref:GoalRef){
+    if(!s.spec.leaseRequired){
+      if(ref.turnId)throw new Error('DIRECT_GOAL_LEASE_NOT_ENABLED');
+      return;
+    }
+    if(!ref.turnId)throw new Error('DIRECT_GOAL_TURN_ID_REQUIRED');
+    const current=s.turnLease;
+    if(current&&Date.now()<Date.parse(current.expiresAt)&&current.holder!==ref.turnId)
+      throw new Error('DIRECT_GOAL_TURN_LEASE_HELD');
+    s.turnLease={holder:ref.turnId,expiresAt:new Date(Math.min(Date.now()+TURN_LEASE_MS,Date.parse(s.deadlineAt))).toISOString()};
   }
   private key(i:Identity){return JSON.stringify([i.principalId,i.sessionId]);}
   private async exclusive<T>(i:Identity,fn:()=>Promise<T>):Promise<T>{
@@ -80,12 +100,12 @@ export class DirectGoalController {
       });
     });
   }
-  async status(sessionId:string){
+  async status(sessionId:string,turnId?:string){
     const session=await this.sessions.inspect(sessionId,true);
     const s=await this.store.get(session.principalId,sessionId);
     if(!s)return {run:null,executionMode:'chatgpt-direct',note:'No direct goal in this session.'};
     const inFlight=this.active.has(JSON.stringify([session.principalId,sessionId]));
-    return {run:s,executionMode:'chatgpt-direct',continuation:describeDirectContinuation(s,inFlight),
+    return {run:s,executionMode:'chatgpt-direct',continuation:describeDirectContinuation(s,inFlight,Date.now(),turnId),
       interrupted:s.actions.some(a=>a.status==='pending')&&!this.active.has(JSON.stringify([session.principalId,sessionId])),
       deadlineReached:Date.now()>=Date.parse(s.deadlineAt),remainingActions:s.spec.maxActions-s.actions.length,
       note:'ChatGPT is the sole planner. No autonomous model invocation; continue in this turn or explicitly resume in a later turn.'};
@@ -98,7 +118,7 @@ export class DirectGoalController {
   private async reserve(i:Identity,ref:GoalRef,kind:DirectAction['kind'],target:string,validate:(s:DirectState)=>void){
     const actionId=randomUUID();
     const s=await this.store.update(i.principalId,i.sessionId,old=>{
-      const v=this.check(old,i,ref.runId); this.assertRevision(v,ref);this.usable(v);validate(v);
+      const v=this.check(old,i,ref.runId); this.assertRevision(v,ref);this.assertLease(v,ref);this.usable(v);validate(v);
       v.actions.push({id:actionId,kind,target,startedAt:now(),status:'pending'});v.revision++;
       return v;
     });
@@ -177,18 +197,18 @@ export class DirectGoalController {
       }
     });
   }
-  async checkpoint(ref:GoalRef,nextAction:string){
+  async checkpoint(ref:GoalRef,nextAction:string,releaseLease=false){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
-      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.usable(s);
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.assertLease(s,ref);this.usable(s);
       s.actions.push({id:randomUUID(),kind:'checkpoint',target:'context',status:'succeeded',startedAt:now(),endedAt:now()});
-      s.nextAction=nextAction;s.revision++;return s;
+      s.nextAction=nextAction;if(releaseLease)delete s.turnLease;s.revision++;return s;
     }));
   }
   async pause(ref:GoalRef){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,old=>{
-      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.usable(s);s.state='paused';s.revision++;return s;
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.assertLease(s,ref);this.usable(s);s.state='paused';delete s.turnLease;s.revision++;return s;
     }));
   }
   async resume(ref:GoalRef,acknowledgeUncertain=false){
@@ -196,7 +216,10 @@ export class DirectGoalController {
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
       const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);
       if(s.state==='completed'||s.state==='budget-exhausted')throw new Error('DIRECT_GOAL_TERMINAL');
-      if(Date.now()>=Date.parse(s.deadlineAt)||s.actions.length>=s.spec.maxActions)throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
+      if(Date.now()>=Date.parse(s.deadlineAt)||(s.actions.length>=s.spec.maxActions&&
+        !(s.state==='active'&&s.spec.criteria.every(c=>s.evidence.some(e=>e.criterionId===c.id)))))
+        throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
+      this.claimLease(s,ref);
       if(s.actions.some(a=>a.status==='pending'||a.status==='uncertain')&&!acknowledgeUncertain)throw new Error('DIRECT_GOAL_ACKNOWLEDGEMENT_REQUIRED');
       const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
       for(const a of s.actions)if(a.status==='pending'){a.status='uncertain';a.endedAt=now();a.detail='Interrupted; explicitly acknowledged without replay.';}
@@ -207,7 +230,7 @@ export class DirectGoalController {
   async complete(ref:GoalRef){
     const i=await this.identity(ref.sessionId);
     return this.exclusive(i,async()=>this.store.update(i.principalId,i.sessionId,async old=>{
-      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);
+      const s=this.check(old,i,ref.runId);this.assertRevision(s,ref);this.assertLease(s,ref);
       if(s.state!=='active'||s.actions.some(a=>a.status==='pending'))throw new Error('DIRECT_GOAL_NOT_ACTIVE');
       if(Date.now()>=Date.parse(s.deadlineAt))throw new Error('DIRECT_GOAL_BUDGET_EXHAUSTED');
       const snapshot=await this.snapshot(i,s.spec,s.protectedHashes);
@@ -218,7 +241,7 @@ export class DirectGoalController {
         if(r.status!=='succeeded'||r.principalId!==i.principalId||r.workSessionId!==i.sessionId||r.workspace!==i.workspace||
           r.projectPath!==i.worktreePath||r.workflow!==c.workflow||!r.endedAt)throw new Error('DIRECT_GOAL_ACCEPTANCE_INVALID: '+c.id);
       }
-      s.state='completed';s.nextAction='Report scoped verification evidence; semantic acceptance remains a ChatGPT review.';s.revision++;return s;
+      s.state='completed';delete s.turnLease;s.nextAction='Report scoped verification evidence; semantic acceptance remains a ChatGPT review.';s.revision++;return s;
     }));
   }
 }

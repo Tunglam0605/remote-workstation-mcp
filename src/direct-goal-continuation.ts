@@ -3,13 +3,16 @@ import type { DirectState } from './direct-goal-store.js';
 export type ContinuationDisposition =
   'verify' | 'repair' | 'complete' | 'hold' | 'stop';
 
-export function describeDirectContinuation(state: DirectState, inFlight = false, nowMs = Date.now()) {
+export function describeDirectContinuation(state: DirectState, inFlight = false, nowMs = Date.now(), turnId?:string) {
   const remainingActions = state.spec.maxActions - state.actions.length;
   const pending = state.actions.some(action => action.status === 'pending');
   const missingCriteria = state.spec.criteria.filter(c =>
     !state.evidence.some(e => e.criterionId === c.id)).map(c => c.id);
   const last = [...state.actions].reverse().find(a => a.kind !== 'checkpoint');
-  const ref = { sessionId: state.sessionId, runId: state.runId, expectedRevision: state.revision };
+  const leaseActive=Boolean(state.turnLease&&nowMs<Date.parse(state.turnLease.expiresAt));
+  const leaseOwned=Boolean(leaseActive&&turnId&&state.turnLease?.holder===turnId);
+  const ref = { sessionId: state.sessionId, runId: state.runId, expectedRevision: state.revision,
+    ...(state.spec.leaseRequired&&leaseOwned?{turnId}: {}) };
   let disposition: ContinuationDisposition;
   let reason: string;
   let nextTool: string | null = null;
@@ -23,12 +26,14 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
   } else if (pending || inFlight || state.state !== 'active') {
     disposition = 'hold';
     reason = pending ? (inFlight ? 'action-in-flight' : 'reconcile-pending-action') : inFlight ? 'action-in-flight' : state.state;
+  } else if (remainingActions <= 0 && missingCriteria.length) {
+    disposition = 'stop'; reason = 'action-budget-exhausted';
+  } else if (state.spec.leaseRequired&&!leaseOwned) {
+    disposition='hold'; reason=leaseActive?'turn-lease-held':'turn-lease-required';
   } else if (!missingCriteria.length) {
     // Complete performs a fresh manifest/evidence check; not a success claim.
     disposition = 'complete'; reason = 'all-recorded-criteria-have-evidence';
     nextTool = 'work_direct_goal_complete'; args = ref;
-  } else if (remainingActions <= 0) {
-    disposition = 'stop'; reason = 'action-budget-exhausted';
   } else if (last?.kind === 'verify' && last.status === 'failed' && last.failure === 'source') {
     disposition = 'repair'; reason = 'source-diagnostic-needs-chatgpt-review';
   } else {
@@ -40,6 +45,8 @@ export function describeDirectContinuation(state: DirectState, inFlight = false,
     version: 1 as const, disposition, reason, actionable, remainingActions,
     deadlineAt: state.deadlineAt, revision: state.revision, missingCriteria,
     nextTool, args,
+    lease:{required:Boolean(state.spec.leaseRequired),active:leaseActive,owned:leaseOwned,
+      expiresAt:state.turnLease?.expiresAt??null},
     trigger: { kind: 'client-controlled' as const, serverStartsModelTurn: false, automaticDispatch: false },
     instruction: actionable
       ? 'Continue in the current ChatGPT turn if permitted. Re-read status before any later turn; use the observed revision. A repair requires ChatGPT to inspect and supply an approved patch. Never reset budgets.'

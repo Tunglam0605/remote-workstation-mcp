@@ -24,7 +24,8 @@ export const directSpec = z.object({
   protectedFiles: z.array(directFile).min(1).max(64),
   criteria: z.array(directCriterion).min(1).max(16),
   maxActions: z.number().int().min(1).max(128).default(32),
-  maxMinutes: z.number().int().min(1).max(240).default(60)
+  maxMinutes: z.number().int().min(1).max(240).default(60),
+  leaseRequired: z.literal(true).optional()
 }).strict().superRefine((v, ctx) => {
   const files = [...v.editableFiles, ...v.protectedFiles].map(p => p.toLowerCase());
   if (new Set(files).size !== files.length || new Set(v.criteria.map(c => c.id)).size !== v.criteria.length)
@@ -49,10 +50,15 @@ export const directState = z.object({
   state:z.enum(['active','paused','blocked','completed','budget-exhausted','interrupted']),
   startedAt:z.iso.datetime(), deadlineAt:z.iso.datetime(), revision:z.number().int().min(0),
   protectedHashes:z.record(z.string(),hash), actions:z.array(action).max(128), evidence:z.array(evidence).max(16),
-  nextAction:z.string().max(1024), reason:z.string().max(2048).optional()
+  nextAction:z.string().max(1024), reason:z.string().max(2048).optional(),
+  turnLease:z.object({holder:z.uuid(),expiresAt:z.iso.datetime()}).strict().optional()
 }).strict().superRefine((v,ctx)=>{
   if(v.actions.length>v.spec.maxActions || v.actions.filter(a=>a.status==='pending').length>1 ||
      Date.parse(v.deadlineAt)<Date.parse(v.startedAt) ||
+     (v.turnLease!==undefined && (!v.spec.leaseRequired ||
+       Date.parse(v.turnLease.expiresAt)>Date.parse(v.deadlineAt) ||
+       Date.parse(v.turnLease.expiresAt)<Date.parse(v.startedAt) ||
+       v.state==='completed' || v.state==='paused')) ||
      new Set(v.actions.map(a=>a.id)).size!==v.actions.length ||
      new Set(v.evidence.map(e=>e.criterionId)).size!==v.evidence.length ||
      v.spec.protectedFiles.some(f=>!v.protectedHashes[f]) ||

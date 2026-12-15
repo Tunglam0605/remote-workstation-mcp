@@ -10,7 +10,7 @@ import { classifyDirectFailure } from '../src/direct-goal-failure.js';
 import { requiredScopeForTool } from '../src/security/request-principal.js';
 
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
-async function fixture(t:test.TestContext){
+async function fixture(t:test.TestContext,leaseRequired?:true){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'direct-goal-'));
   t.after(()=>fs.rm(root,{recursive:true,force:true}));
   const repo=path.join(root,'repo'),wt=path.join(root,'wt');
@@ -40,7 +40,7 @@ async function fixture(t:test.TestContext){
   }};
   const runs={get:async(id:string)=>{const r=records.get(id);if(!r)throw new Error('missing');return r;}};
   const make=()=>new DirectGoalController(store,sessions as any,trees as any,paths,files,workflows,runs);
-  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria:[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:5});
+  const goal=make(),spec=directSpec.parse({objective:'Fix clamp',editableFiles:['source.c'],protectedFiles:['test.c'],criteria:[{id:'build',description:'Immutable assertions',workflow:'firmware.build'}],maxActions:8,maxMinutes:5,leaseRequired});
   const start=await goal.start(sessionId,spec);
   return {goal,store,make,ref:{sessionId,runId:start.runId},start,wt,records,setFailure:(v:unknown)=>{failure=v;}};
 }
@@ -170,4 +170,43 @@ test('continuation does not replay paused, blocked, pending or exhausted goals',
   const pending={...f.start,actions:[{id:randomUUID(),kind:'edit' as const,target:'source.c',startedAt:new Date().toISOString(),status:'pending' as const}]};
   assert.equal(describeDirectContinuation(pending).reason,'reconcile-pending-action');
   assert.equal(describeDirectContinuation({...f.start,spec:{...f.start.spec,maxActions:1},actions:[{...pending.actions[0]!,status:'succeeded'}]}).reason,'action-budget-exhausted');
+});
+
+test('leased turn handoff rejects competing and stale clients, preserves original budget',async t=>{
+  const f=await fixture(t,true),a=randomUUID(),b=randomUUID();
+  assert.equal((await f.goal.status(f.ref.sessionId)).continuation?.reason,'turn-lease-required');
+  await assert.rejects(f.goal.verify(f.ref,'build'),/REVISION_REQUIRED/);
+  await assert.rejects(f.goal.verify({...f.ref,expectedRevision:0,turnId:a},'build'),/TURN_LEASE_REQUIRED/);
+  const first=await f.goal.resume({...f.ref,expectedRevision:0,turnId:a});
+  assert.equal(first.turnLease?.holder,a);
+  assert.equal((await f.goal.status(f.ref.sessionId,a)).continuation?.disposition,'verify');
+  assert.equal((await f.goal.status(f.ref.sessionId,b)).continuation?.reason,'turn-lease-held');
+  await assert.rejects(f.goal.resume({...f.ref,expectedRevision:first.revision,turnId:b}),/TURN_LEASE_HELD/);
+  await assert.rejects(f.goal.verify({...f.ref,expectedRevision:first.revision,turnId:b},'build'),/TURN_LEASE_REQUIRED/);
+  const fail=await f.goal.verify({...f.ref,expectedRevision:first.revision,turnId:a},'build');
+  const handoff=await f.goal.checkpoint({...f.ref,expectedRevision:fail.revision,turnId:a},'repair upper branch',true);
+  assert.equal(handoff.turnLease,undefined);
+  const resumed=await f.make().resume({...f.ref,expectedRevision:handoff.revision,turnId:b});
+  assert.equal(resumed.turnLease?.holder,b);assert.equal(resumed.deadlineAt,f.start.deadlineAt);
+  assert.equal(resumed.actions.length,2);
+  await assert.rejects(f.goal.edit({...f.ref,expectedRevision:resumed.revision,turnId:a},'source.c','bad','good',sha('bad')),/TURN_LEASE_REQUIRED/);
+  const edited=await f.goal.edit({...f.ref,expectedRevision:resumed.revision,turnId:b},'source.c','bad','good',sha('bad'));
+  const passed=await f.goal.verify({...f.ref,expectedRevision:edited.revision,turnId:b},'build');
+  const done=await f.goal.complete({...f.ref,expectedRevision:passed.revision,turnId:b});
+  assert.equal(done.state,'completed');assert.equal(done.turnLease,undefined);assert.equal(done.actions.length,4);
+});
+
+test('expired lease cannot replay a pending action; new turn must explicitly reconcile',async t=>{
+  const f=await fixture(t,true),a=randomUUID(),b=randomUUID();
+  const start=await f.goal.resume({...f.ref,expectedRevision:0,turnId:a});
+  const pending=await f.store.update('owner',f.ref.sessionId,old=>({...old!,revision:old!.revision+1,
+    turnLease:{holder:a,expiresAt:old!.startedAt},actions:[{id:randomUUID(),kind:'edit',target:'source.c',startedAt:old!.startedAt,status:'pending'}]}));
+  const restarted=f.make();
+  assert.equal((await restarted.status(f.ref.sessionId,b)).continuation?.reason,'reconcile-pending-action');
+  await assert.rejects(restarted.resume({...f.ref,expectedRevision:pending.revision,turnId:b}),/ACKNOWLEDGEMENT_REQUIRED/);
+  assert.equal((await restarted.status(f.ref.sessionId)).run?.turnLease?.holder,a);
+  const reconciled=await restarted.resume({...f.ref,expectedRevision:pending.revision,turnId:b},true);
+  assert.equal(reconciled.actions[0]?.status,'uncertain');assert.equal(reconciled.turnLease?.holder,b);
+  assert.equal(await fs.readFile(path.join(f.wt,'source.c'),'utf8'),'bad');
+  assert.equal(reconciled.deadlineAt,start.deadlineAt);
 });
